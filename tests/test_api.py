@@ -126,7 +126,8 @@ def test_full_flow_upload_ask_follow_up_restart(env, tmp_path):
         provider.replies = ["fib exponential time", "It is exponential [S1].\nSTATUS: sufficient"]
         follow = c.post(f"/api/conversations/{cid}/messages?stream=false",
                         json={"question": "Why is it slow?"}, headers=H).json()
-        assert follow["type"] == "done" and follow["message"]["retrieval_query"] == "fib exponential time"
+        assert follow["type"] == "done" and follow["message"]["retrieval_query"] == (
+            "fib exponential time | Why is it slow?")
 
         # learning items
         sid = c.post("/api/saved", json={"message_id": answer["id"]}, headers=H).json()["id"]

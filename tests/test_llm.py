@@ -206,6 +206,16 @@ def test_settings_from_env(tmp_path):
     assert "llm_api_key" not in shown
 
 
+def test_application_code_does_not_call_ollama():
+    from pathlib import Path
+
+    banned = ("OllamaProvider", "11434", "/api/chat", "ollama serve", "openai_compatible")
+    for path in Path("eventwise").rglob("*.py"):
+        text = path.read_text()
+        for token in banned:
+            assert token not in text, f"{path} still contains {token}"
+
+
 def test_start_script_does_not_launch_ollama():
     from pathlib import Path
 

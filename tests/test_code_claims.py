@@ -50,6 +50,22 @@ def test_accurate_concurrency_answer_is_not_flagged():
     assert code_claim_warnings(QUESTION, RIGHT) == []
 
 
+def test_qualified_negation_is_not_a_positive_claim():
+    denied = (
+        "SELECT FOR UPDATE is a pessimistic row lock, not optimistic concurrency control. "
+        "It does not, by itself, block an ordinary SELECT. "
+        "This is not, by itself, sufficient to prevent overselling. "
+        "Lost updates and write skew are not the same anomaly."
+    )
+    assert code_claim_warnings(QUESTION, denied) == []
+    asserted = (
+        "The lock blocks an ordinary SELECT. "
+        "This approach is sufficient to prevent overselling."
+    )
+    warnings = " ".join(code_claim_warnings(QUESTION, asserted))
+    assert "ordinary SELECT" in warnings and "should not call the statements sufficient" in warnings
+
+
 def test_plain_questions_get_no_code_observations():
     assert code_observations("How does the recursive fib function work?") == []
 

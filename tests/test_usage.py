@@ -37,6 +37,28 @@ def test_monthly_limit_blocks_before_a_paid_call_and_a_success_is_priced(tmp_pat
     assert "not the OpenAI" in summary["disclaimer"]
 
 
+def test_reasoning_tokens_are_recorded_and_not_priced_twice(tmp_path):
+    from eventwise.llm import LLMResult
+    from eventwise.usage import estimate_cost
+
+    settings = make_settings(tmp_path, llm_model="gpt-6.2-sol", monthly_limit_usd=10, max_input_tokens=1000)
+    db = make_db(settings)
+    book = UsageBook(db, settings)
+    reservation = book.reserve("answer", "gpt-6.2-sol", None, None, 100)
+    result = LLMResult(content="ok", model="gpt-6.2-sol", prompt_tokens=1000, completion_tokens=100,
+                       cached_input_tokens=400, cache_write_tokens=100, reasoning_tokens=40)
+    cost = book.finish(reservation, result, "success", duration_ms=20)
+    expected = estimate_cost("gpt-6.2-sol", 1000, 400, 100, settings, 100)
+    assert cost == expected
+    with db.read() as conn:
+        row = conn.execute(
+            "SELECT input_tokens, cached_input_tokens, cache_write_tokens, output_tokens, "
+            "reasoning_tokens, estimated_cost_usd FROM api_usage WHERE id = ?", (reservation,)).fetchone()
+    assert (row[0], row[1], row[2], row[3], row[4]) == (1000, 400, 100, 100, 40)
+    assert float(row[5]) == expected
+    assert estimate_cost("gpt-6.2-sol", 1000, 400, 100, settings, 100) == expected
+
+
 def test_routing_analysis_rewrite_and_answer(tmp_path):
     settings = make_settings(tmp_path, llm_model="gpt-6.2-sol", query_model="gpt-6-luna")
     db = make_db(settings)

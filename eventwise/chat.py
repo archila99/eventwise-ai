@@ -194,6 +194,7 @@ class ChatService:
                                        "total": round((time.perf_counter() - started) * 1000, 1)},
                         "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,
                         "cached_input_tokens": result.cached_input_tokens,
+                        "cache_write_tokens": result.cache_write_tokens,
                         "reasoning_tokens": result.reasoning_tokens,
                         "estimated_cost_usd": round(sum(costs), 6),
                         "cost_disclaimer": "Estimated from configured token prices, not the OpenAI billing balance.",

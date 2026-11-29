@@ -553,12 +553,27 @@ class ConversationRepository:
         with self.db.read() as conn:
             rows = conn.execute(
                 "SELECT u.id AS question_id, u.content AS question, a.id AS answer_id, a.content AS answer, "
-                "u.code AS code, u.code_language AS language "
+                "u.code AS code, u.code_language AS language, a.metadata AS metadata "
                 "FROM messages u JOIN messages a ON a.reply_to_id = u.id AND a.superseded = 0 "
                 "AND a.status = 'complete' WHERE u.conversation_id = ? AND u.role = 'user' "
                 + ("AND u.id < ? " if before_message_id else "") + "ORDER BY u.id",
                 (conversation_id, before_message_id) if before_message_id else (conversation_id,)).fetchall()
-        return _rows(rows)
+        turns = []
+        for row in _rows(rows):
+            raw = row.pop("metadata", None)
+            analysis = None
+            if raw:
+                try:
+                    data = json.loads(raw) if isinstance(raw, str) else raw
+                except json.JSONDecodeError:
+                    data = {}
+                found = (data or {}).get("code_analysis") or {}
+                if found:
+                    analysis = {"concepts": list(found.get("concepts") or [])[:8],
+                                "identifiers": list(found.get("identifiers") or [])[:16]}
+            row["analysis"] = analysis
+            turns.append(row)
+        return turns
 
     def set_summary(self, conversation_id: int, summary: str, upto_message_id: int) -> None:
         with self.db.transaction() as conn:

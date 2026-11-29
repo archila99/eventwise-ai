@@ -35,6 +35,31 @@ def test_finalize_keeps_valid_markers_and_drops_invented_ones():
     assert c["document_title"] == "SICP" and c["page"] == 3 and c["edition"] == "2nd" and c["passage"]
 
 
+def test_unsupported_answers_do_not_keep_weak_citations():
+    mention = finalize(
+        "The sources mention recursion in passing [S1], but they do not explain this topic.\n"
+        "General knowledge (not from your sources)\nA stack frame is created [S1].\nSTATUS: insufficient",
+        [_ev("S1")])
+    assert mention.sufficiency == "insufficient" and mention.citations == []
+    assert "[S1]" not in mention.content
+    partial = finalize("Recursion calls itself [S1]. The sources do not explain tail calls.\nSTATUS: partial",
+                       [_ev("S1")])
+    assert [c["marker"] for c in partial.citations] == ["S1"]
+    assert partial.content.count("[S1]") == 1
+
+
+def test_follow_up_search_keeps_earlier_terms():
+    from eventwise.rag import prior_context_query
+
+    history = [{"question": "Why this wrapper?", "answer": "It copies.", "code": "return Widget.copyOf(items)",
+                "analysis": {"identifiers": ["Widget.copyOf"], "concepts": ["encapsulation"]}}]
+    carried = prior_context_query("Does that wrapper still share the original?", history)
+    assert carried is not None and "Widget.copyOf" in carried and "encapsulation" in carried
+    assert prior_context_query(
+        "What is the difference between a B-tree and an LSM-tree when both keep keys in sorted order?",
+        history) is None
+
+
 def test_finalize_downgrades_unsupported_claims():
     out = finalize("It is fine.\nSTATUS: sufficient", [_ev("S1")])
     assert out.sufficiency == "partial" and not out.citations
@@ -98,7 +123,7 @@ def test_follow_up_uses_history_and_condensed_query(chat_env):
     service.ask(cid, "What does fib do?")
     final = service.ask(cid, "Why is it slow?")
     assert final["type"] == "done"
-    assert final["message"]["retrieval_query"] == "fibonacci recursion time complexity"
+    assert final["message"]["retrieval_query"] == "fibonacci recursion time complexity | Why is it slow?"
     condense_call, answer_call = provider.calls[1], provider.calls[2]
     assert "Latest question: Why is it slow?" in condense_call[-1].content
     roles = [m.role for m in answer_call]
@@ -187,10 +212,11 @@ def test_follow_up_sees_the_previous_snippet_without_another_analysis(chat_env):
     code = "def f():\n    return 1\n"
     cid = ConversationRepository(db).create()
     service.ask(cid, "What does this return?", code=code)
-    service.ask(cid, "And if it is called twice?")
+    follow = service.ask(cid, "And if it is called twice?")
     assert len(provider.calls) == 4
     condense = provider.calls[2][-1].content
-    assert "def f():" in condense and "    return 1" in condense
+    assert "def f():" in condense and "    return 1" in condense and "Terms:" in condense
+    assert "f" in follow["message"]["retrieval_query"]
 
 
 def test_sql_in_the_code_field_is_checked_against_the_answer(chat_env):

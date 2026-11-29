@@ -103,25 +103,27 @@ class UsageBook:
             cost = estimate_cost(result.model, result.prompt_tokens or 0, result.cached_input_tokens or 0,
                                  result.completion_tokens or 0, self.settings, result.cache_write_tokens or 0)
             tokens = (result.prompt_tokens or 0, result.cached_input_tokens or 0,
-                      result.completion_tokens or 0, result.reasoning_tokens or 0)
+                      result.cache_write_tokens or 0, result.completion_tokens or 0,
+                      result.reasoning_tokens or 0)
             recorded = "success"
             error_text = None
         else:
             cost = 0.0
-            tokens = (0, 0, 0, 0)
+            tokens = (0, 0, 0, 0, 0)
             recorded = "failure"
             error_text = _safe_error(error)
         with self.db.transaction() as conn:
             if model is None:
                 conn.execute(
-                    "UPDATE api_usage SET input_tokens = ?, cached_input_tokens = ?, output_tokens = ?, "
-                    "reasoning_tokens = ?, estimated_cost_usd = ?, duration_ms = ?, status = ?, error = ? "
-                    "WHERE id = ?", (*tokens, cost, duration_ms, recorded, error_text, reservation_id))
+                    "UPDATE api_usage SET input_tokens = ?, cached_input_tokens = ?, cache_write_tokens = ?, "
+                    "output_tokens = ?, reasoning_tokens = ?, estimated_cost_usd = ?, duration_ms = ?, "
+                    "status = ?, error = ? WHERE id = ?",
+                    (*tokens, cost, duration_ms, recorded, error_text, reservation_id))
             else:
                 conn.execute(
-                    "UPDATE api_usage SET input_tokens = ?, cached_input_tokens = ?, output_tokens = ?, "
-                    "reasoning_tokens = ?, estimated_cost_usd = ?, duration_ms = ?, status = ?, error = ?, "
-                    "model = ? WHERE id = ?",
+                    "UPDATE api_usage SET input_tokens = ?, cached_input_tokens = ?, cache_write_tokens = ?, "
+                    "output_tokens = ?, reasoning_tokens = ?, estimated_cost_usd = ?, duration_ms = ?, "
+                    "status = ?, error = ?, model = ? WHERE id = ?",
                     (*tokens, cost, duration_ms, recorded, error_text, model, reservation_id))
         return cost
 
