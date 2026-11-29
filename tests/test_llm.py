@@ -168,6 +168,19 @@ def test_refusal_and_length_are_reported():
     assert provider.chat([ChatMessage("user", "q")]).done_reason == "length"
 
 
+def test_message_text_is_used_when_output_text_is_blank():
+    response = SimpleNamespace(
+        output_text="", status="completed", model="gpt-6-luna", usage=_usage(output_tokens=20, reasoning=12),
+        incomplete_details=None,
+        output=[
+            SimpleNamespace(type="reasoning", content=[]),
+            SimpleNamespace(type="message", content=[SimpleNamespace(type="output_text", text="fib recursion cost")]),
+        ],
+    )
+    provider = OpenAIProvider(_settings(), "gpt-6-luna", client=_Client([response]))
+    assert provider.chat([ChatMessage("user", "q")]).content == "fib recursion cost"
+
+
 def test_cost_does_not_double_count_cached_or_reasoning_tokens():
     settings = Settings()
     assert estimate_cost("gpt-6-luna", 1_000_000, 0, 0, settings) == 0.10

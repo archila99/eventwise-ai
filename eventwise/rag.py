@@ -467,8 +467,11 @@ class RagPipeline:
             lines.append(f"Assistant: {strip_markers(strip_status(turn['answer']))[:400]}")
         prompt = "Conversation:\n" + "\n".join(lines) + f"\n\nLatest question: {question}"
         try:
+            # Reasoning tokens count toward max_output_tokens. A short cap can be spent
+            # entirely on reasoning, which comes back as an empty query.
             result = provider.chat([ChatMessage("system", CONDENSE_PROMPT), ChatMessage("user", prompt)],
-                                   GenerationOptions(num_ctx=cfg.num_ctx, max_tokens=80, temperature=0.0,
+                                   GenerationOptions(num_ctx=cfg.num_ctx, max_tokens=cfg.query_max_tokens,
+                                                     temperature=0.0,
                                                      reasoning_effort=getattr(cfg, "query_reasoning", "low"),
                                                      operation="rewriting"))
             query = " ".join(result.content.strip().strip('"').split())

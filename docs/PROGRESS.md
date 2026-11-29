@@ -30,6 +30,7 @@ Context: `docs/audit/` (read-only audit, 00–19). Backlog order: `docs/audit/18
 | 11 | Accuracy: negation-aware SQL checks, follow-up context, unsupported citations, usage ledger | Done. Suite 219 passed, 26 skipped. Fourteen live questions, new spend $0.092. The reader warning no longer fires on "does not, by itself". See `docs/testing/OPENAI.md` |
 | 12 | Frontend: persistent light/dark theme, conversation sidebar, citations, library cards, usage board | Done. Suite 220 passed, 26 skipped. Playwright covers upload, duplicates, a code question, citations, saved answers, theme, usage, an offline error, and desktop/mobile overflow. The live check reused the existing books and conversation 42 and did not ask a new question. See `docs/testing/FRONTEND-E2E.md` |
 | 13 | Repository cleanup after the OpenAI migration | Done. Removed the file-index retrieval scorer and the competition dataset inspector, and two unused settings. Suite 221 passed, 25 skipped. Books, embeddings, conversations, and `var/eventwise.db` were not touched. See `docs/maintenance/REPOSITORY-CLEANUP.md` |
+| 14 | Conversation memory: bounded recent context, incremental summaries, retrieval of older messages | In progress. The follow-up rewrite now uses `query_max_tokens` (default 400), because an 80-token cap was spent on Luna's reasoning and the visible query came back empty. Message text is read when `output_text` is blank. |
 
 ## Verified facts (this machine)
 
