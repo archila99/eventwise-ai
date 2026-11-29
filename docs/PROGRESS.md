@@ -1,6 +1,6 @@
 # Progress — local-first learning platform
 
-Branch: `feature/local-learning-platform` (never merge to `main` from an agent session).
+Branch: `feature/local-learning-platform`, merged to `main` as v1.0.0 at the owner's request.
 Context: `docs/audit/` (read-only audit, 00–19). Backlog order: `docs/audit/18-PROPOSED-DEVELOPMENT-BACKLOG.md`.
 
 ## Decisions
