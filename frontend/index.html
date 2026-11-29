@@ -48,6 +48,28 @@
             <option value="figure">Figures only</option>
           </select>
         </div>
+        <details class="code-entry">
+          <summary>Add code (optional)</summary>
+          <div class="code-tools">
+            <label for="code-language">Language</label>
+            <select id="code-language">
+              <option value="">Auto detect</option>
+              <option>Java</option>
+              <option>Python</option>
+              <option>JavaScript</option>
+              <option>TypeScript</option>
+              <option>SQL</option>
+              <option>Go</option>
+              <option>Rust</option>
+              <option>C</option>
+              <option>C++</option>
+              <option>C#</option>
+              <option>Kotlin</option>
+            </select>
+          </div>
+          <textarea id="code" rows="6" maxlength="20000" spellcheck="false"
+            placeholder="Paste a snippet. Indentation and line breaks are kept."></textarea>
+        </details>
         <div class="compose-row">
           <textarea id="question" rows="2" maxlength="4000"
             placeholder="Ask about programming, architecture, a library or a book… (Enter to send, Shift+Enter for a new line)"></textarea>

@@ -202,6 +202,27 @@ def test_multiline_question_keeps_line_breaks(env):
         assert all("passage" not in item for item in evidence)
 
 
+def test_code_field_is_stored_unchanged(env):
+    settings, provider = env
+    code = "def f():\n    return areas.values()\n"
+    provider.replies = [
+        '{"language":"python","intent":"what f returns","concepts":["return"],"identifiers":["f"],"queries":["return"]}',
+        "It returns the values [S1].\nSTATUS: partial",
+    ]
+    with _client(settings, provider) as c:
+        cid = c.post("/api/conversations", json={}, headers=H).json()["id"]
+        done = c.post(f"/api/conversations/{cid}/messages?stream=false",
+                      json={"question": "What does this return?", "code": code, "language": "Python"},
+                      headers=H).json()
+        assert done["type"] == "done"
+        stored = c.get(f"/api/conversations/{cid}").json()["messages"][0]
+        assert stored["code"] == code and stored["code_language"] == "Python"
+        assert code in provider.calls[-1][-1].content
+        too_big = c.post(f"/api/conversations/{cid}/messages",
+                         json={"question": "q", "code": "x" * 20001}, headers=H)
+        assert too_big.status_code == 422
+
+
 def test_model_unavailable_is_reported(env):
     from eventwise.llm import LLMUnavailable
 

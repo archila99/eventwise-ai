@@ -40,3 +40,9 @@ Remaining gaps in that answer, not corrected in prose:
 - It invented marker S11. The marker was removed and a warning was stored.
 
 No production branch matches this question text or the word "tickets".
+
+## Same statements in the code field
+
+Conversation "Code QA ticket snippet" (id 10), document 77 only. Wall clock 42.50 s. Analysis 6,339.5 ms plus retrieval 164.0 ms. Two model calls. Stored status `partial`.
+
+The answer says the lock is pessimistic, that it is not sufficient to prevent overselling, and that the counter can become negative without an `available_tickets > 0` check. It still says the lock stops other transactions from reading the row; that warning was stored. Marker S9 was removed. Remaining citations are p. 266, p. 267 (Preventing Lost Updates) and p. 273 (Write Skew and Phantoms). Full comparison: `docs/testing/CODE-QA.md`.

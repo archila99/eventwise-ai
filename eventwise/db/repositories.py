@@ -497,10 +497,12 @@ class ConversationRepository:
         with self.db.read() as conn:
             return conn.execute("SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)).fetchone() is not None
 
-    def add_user_message(self, conversation_id: int, content: str) -> int:
+    def add_user_message(self, conversation_id: int, content: str, code: str | None = None,
+                         language: str | None = None) -> int:
         with self.db.transaction() as conn:
-            message_id = conn.execute("INSERT INTO messages (conversation_id, role, content) VALUES (?, 'user', ?)",
-                                      (conversation_id, content)).lastrowid
+            message_id = conn.execute(
+                "INSERT INTO messages (conversation_id, role, content, code, code_language) "
+                "VALUES (?, 'user', ?, ?, ?)", (conversation_id, content, code, language)).lastrowid
             first = conn.execute("SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
                                  (conversation_id,)).fetchone()[0] == 1
             if first:
@@ -550,7 +552,8 @@ class ConversationRepository:
         """Completed question/answer pairs in order (current answers only)."""
         with self.db.read() as conn:
             rows = conn.execute(
-                "SELECT u.id AS question_id, u.content AS question, a.id AS answer_id, a.content AS answer "
+                "SELECT u.id AS question_id, u.content AS question, a.id AS answer_id, a.content AS answer, "
+                "u.code AS code, u.code_language AS language "
                 "FROM messages u JOIN messages a ON a.reply_to_id = u.id AND a.superseded = 0 "
                 "AND a.status = 'complete' WHERE u.conversation_id = ? AND u.role = 'user' "
                 + ("AND u.id < ? " if before_message_id else "") + "ORDER BY u.id",

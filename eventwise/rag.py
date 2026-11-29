@@ -35,7 +35,7 @@ Rules:
 4. If the sources do not contain enough information, say so plainly and state what is missing. If sources disagree, describe the disagreement and cite each side.
 5. When showing code from a source, copy it exactly in a fenced code block with the language name. Label any code you write yourself as your own illustration.
 6. Write in Markdown. Be accurate and clear for a learner; avoid filler.
-7. When the user pastes code or SQL, explain those statements. Do not describe a safer version as if it were the code they pasted. Say what the statements do, then which checks they omit.
+7. When the user pastes code or SQL, or attaches it as submitted code, explain those statements. That code is the learner's, not a library source: do not put a source marker on it. Do not describe a safer version as if it were the code they pasted. Say what the statements do, then which checks they omit.
 8. Name a mechanism by what the code does. SELECT FOR UPDATE takes a pessimistic row lock. Optimistic concurrency control checks a version at write time and does not hold a lock while the caller decides. Do not call a row lock optimistic.
 9. A row lock blocks conflicting locks and updates. It does not by itself stop another transaction from reading the row with an ordinary SELECT. Do not claim that it does unless a source says so.
 10. Lost updates, dirty reads, non-repeatable reads, phantoms and write skew are different anomalies. Do not describe two of them as the same thing.
@@ -142,6 +142,15 @@ class Final:
 
 def estimate_tokens(text: str) -> int:
     return int(len(text) / CHARS_PER_TOKEN) + 1
+
+
+def _history_user(turn: dict[str, Any]) -> str:
+    text = turn.get("question") or ""
+    code = turn.get("code")
+    if not code:
+        return text
+    lang = turn.get("language") or ""
+    return f"{text}\n\nSubmitted code:\n```{lang}\n{code[:2000]}\n```"
 
 
 def strip_markers(text: str) -> str:
@@ -331,6 +340,8 @@ class RagPipeline:
         lines = []
         for turn in history[-3:]:
             lines.append(f"User: {turn['question'][:400]}")
+            if turn.get("code"):
+                lines.append("Code:\n" + turn["code"][:500])
             lines.append(f"Assistant: {strip_markers(strip_status(turn['answer']))[:400]}")
         prompt = "Conversation:\n" + "\n".join(lines) + f"\n\nLatest question: {question}"
         try:
@@ -344,22 +355,32 @@ class RagPipeline:
         return f"{history[-1]['question']} {question}", None
 
     def prepare(self, question: str, history: list[dict[str, Any]], summary: str | None, filters: SearchFilters,
-                cfg: RuntimeConfig, provider: LLMProvider, vision: bool) -> Prepared:
+                cfg: RuntimeConfig, provider: LLMProvider, vision: bool, code: str | None = None,
+                language: str | None = None, analysis: Any | None = None) -> Prepared:
         import time
 
         timings: dict[str, float] = {}
         warnings: list[str] = []
         t = time.perf_counter()
         query = question
-        if history and cfg.condense_followups:
+        queries = [question]
+        if code and analysis is not None:
+            queries = [question, *analysis.queries]
+            if analysis.warning:
+                warnings.append(analysis.warning)
+            timings["analysis"] = analysis.elapsed_ms
+        elif history and cfg.condense_followups:
             query, warning = self.condense(question, history, provider, cfg)
             if warning:
                 warnings.append(warning)
             timings["condense"] = round((time.perf_counter() - t) * 1000, 1)
+            queries = [query]
         elif history:
             query = f"{history[-1]['question']} {question}"
+            queries = [query]
         t = time.perf_counter()
-        response = self.index.search(query, filters, cfg.retrieval_config())
+        response = self.index.search_many(queries, filters, cfg.retrieval_config())
+        query = response.query
         timings["retrieval"] = round((time.perf_counter() - t) * 1000, 1)
         warnings += [w for w in response.warnings if "No evidence found" not in w]
         retriever = self.index.retriever()
@@ -367,7 +388,7 @@ class RagPipeline:
         history_msgs: list[ChatMessage] = []
         recent = history[-cfg.history_turns:] if cfg.history_turns > 0 else []
         for turn in recent:
-            history_msgs.append(ChatMessage("user", turn["question"]))
+            history_msgs.append(ChatMessage("user", _history_user(turn)))
             answer = strip_markers(strip_status(turn["answer"]))
             if len(answer) > MAX_HISTORY_ANSWER_CHARS:
                 answer = answer[:MAX_HISTORY_ANSWER_CHARS] + " …"
@@ -376,13 +397,13 @@ class RagPipeline:
         if summary and len(history) > len(recent):
             summary_text = f"<conversation_summary>\n{summary}\n</conversation_summary>\n\n"
 
-        fixed = SYSTEM_TOKENS + estimate_tokens(question) + estimate_tokens(summary_text) + \
+        fixed = SYSTEM_TOKENS + estimate_tokens(question) + estimate_tokens(code or "") + estimate_tokens(summary_text) + \
             sum(estimate_tokens(m.content) for m in history_msgs)
         budget_tokens = cfg.num_ctx - cfg.max_tokens - fixed - 256
         while budget_tokens < 1500 and history_msgs:  # drop oldest turns before squeezing evidence
             history_msgs = history_msgs[2:]
-            fixed = SYSTEM_TOKENS + estimate_tokens(question) + estimate_tokens(summary_text) + \
-                sum(estimate_tokens(m.content) for m in history_msgs)
+            fixed = SYSTEM_TOKENS + estimate_tokens(question) + estimate_tokens(code or "") + \
+                estimate_tokens(summary_text) + sum(estimate_tokens(m.content) for m in history_msgs)
             budget_tokens = cfg.num_ctx - cfg.max_tokens - fixed - 256
         evidence = build_evidence(response, retriever, self.index.documents,
                                   max(2000, int(budget_tokens * CHARS_PER_TOKEN)))
@@ -400,9 +421,15 @@ class RagPipeline:
                     image_markers[element_id] = by_key[element_id].marker
 
         label = "Latest question (answer only this)" if history_msgs else "Question"
-        notes = code_observations(question)
+        examined = f"{question}\n{code}" if code else question
+        notes = code_observations(examined)
         note_block = ("Checks on the pasted statements:\n" + "\n".join(f"- {note}" for note in notes) + "\n\n") if notes else ""
-        user = f"{summary_text}{render_sources(evidence, image_markers)}\n\n{note_block}{label}: {question}"
+        code_block = ""
+        if code:
+            lang = language or (analysis.language if analysis is not None and analysis.language != "unknown" else "")
+            fence = lang if lang and "\n" not in lang else ""
+            code_block = f"Submitted code:\n```{fence}\n{code}\n```\n\n"
+        user = f"{summary_text}{render_sources(evidence, image_markers)}\n\n{note_block}{code_block}{label}: {question}"
         messages = [ChatMessage("system", SYSTEM_PROMPT), *history_msgs, ChatMessage("user", user, images)]
         return Prepared(question=question, retrieval_query=query, evidence=evidence, messages=messages,
                         warnings=warnings, timings_ms=timings, prompt_chars=sum(len(m.content) for m in messages))

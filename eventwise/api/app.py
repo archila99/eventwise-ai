@@ -72,6 +72,8 @@ class FiltersBody(Strict):
 
 class AskBody(Strict):
     question: str = Field(min_length=1, max_length=4000)
+    code: str | None = Field(default=None, max_length=20000)
+    language: str | None = Field(default=None, max_length=40)
     filters: FiltersBody = Field(default_factory=FiltersBody)
 
 
@@ -515,7 +517,8 @@ def create_app(settings: Settings | None = None, embedder=None, provider_factory
         question = normalise_question(body.question)
         if not question:
             raise HTTPException(400, "Enter a question.")
-        events = chat.ask_stream(conversation_id, question, body.filters.to_filters())
+        events = chat.ask_stream(conversation_id, question, body.filters.to_filters(),
+                                 code=body.code, language=body.language)
         if stream:
             return _sse(events)
         final = None

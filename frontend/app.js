@@ -164,7 +164,12 @@ function renderConversation() {
 }
 
 function userNode(m) {
-  return h("div", { class: "msg user" }, h("div", { class: "bubble", text: m.content }));
+  const bubble = h("div", { class: "bubble" }, h("div", { text: m.content }));
+  if (m.code) {
+    bubble.append(h("pre", { class: "user-code" }, m.code));
+    if (m.code_language) bubble.append(h("span", { class: "muted small", text: m.code_language }));
+  }
+  return h("div", { class: "msg user" }, bubble);
 }
 
 function citationButton(marker, lookup) {
@@ -271,7 +276,12 @@ async function runStream(path, body, placeholder) {
   setBusy(true);
   try {
     await stream(path, body, (ev) => {
-      if (ev.type === "stage") ui.status.textContent = { retrieving: "Searching your library…", "understanding follow-up": "Understanding the follow-up…", generating: "Writing the answer with the local model…" }[ev.stage] || ev.stage;
+      if (ev.type === "stage") ui.status.textContent = {
+        retrieving: "Searching your library…",
+        "understanding follow-up": "Understanding the follow-up…",
+        "analysing code": "Reading the code…",
+        generating: "Writing the answer with the local model…",
+      }[ev.stage] || ev.stage;
       else if (ev.type === "sources") {
         previews = Object.fromEntries(ev.sources.map((s) => [s.marker, s]));
         const titles = [...new Set(ev.sources.map((s) => s.document_title))];
@@ -303,6 +313,9 @@ async function send(e) {
   e.preventDefault();
   const input = $("question");
   const question = input.value.trim();
+  const codeEl = $("code");
+  const code = codeEl.value;
+  const language = $("code-language").value;
   if (!question || state.streaming) return;
   try {
     if (!state.conversation) {
@@ -312,11 +325,17 @@ async function send(e) {
     }
     const box = $("messages");
     box.querySelector(".empty-chat")?.remove();
-    box.append(userNode({ content: question }));
+    const body = { question, filters: currentFilters() };
+    if (code.trim()) {
+      body.code = code;
+      if (language) body.language = language;
+    }
+    box.append(userNode({ content: question, code: body.code || null, code_language: body.language || null }));
     const placeholder = h("div");
     box.append(placeholder);
     input.value = "";
-    await runStream(`/api/conversations/${state.conversation.id}/messages`, { question, filters: currentFilters() }, placeholder);
+    codeEl.value = "";
+    await runStream(`/api/conversations/${state.conversation.id}/messages`, body, placeholder);
   } catch (err) { fail(err); }
 }
 

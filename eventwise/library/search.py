@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import numpy as np
@@ -114,6 +114,51 @@ class LibraryIndex:
         keys = self.doc_keys(filters)
         return retriever.search(query, top_k=(config or retriever.config).top_k, kinds=filters.kinds or None,
                                 mode="hybrid", config=config, doc_ids=keys)
+
+    def search_many(self, queries: list[str], filters: SearchFilters | None = None,
+                    config: RetrievalConfig | None = None):
+        """Run the existing hybrid search for each query and fuse the lists with RRF.
+
+        At most four queries. One query is the normal search.
+        """
+        filters = filters or SearchFilters()
+        config = config or RetrievalConfig()
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for query in queries:
+            key = " ".join(query.split()).lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(query.strip())
+            if len(cleaned) == 4:
+                break
+        if len(cleaned) <= 1:
+            return self.search(cleaned[0] if cleaned else "", filters, config)
+        responses = [self.search(query, filters, config) for query in cleaned]
+        scores: dict[str, float] = {}
+        chosen = {}
+        for response in responses:
+            for rank, item in enumerate(response.results, start=1):
+                scores[item.element_id] = scores.get(item.element_id, 0.0) + 1.0 / (config.rrf_k + rank)
+                current = chosen.get(item.element_id)
+                if current is None or item.score > current.score:
+                    chosen[item.element_id] = item
+        ordered = sorted(scores, key=lambda eid: (-scores[eid], eid))[:config.top_k]
+        results = [replace(chosen[eid], rank=i, score=scores[eid]) for i, eid in enumerate(ordered, start=1)]
+        warnings: list[str] = []
+        for response in responses:
+            for warning in response.warnings:
+                if warning not in warnings and "No evidence found" not in warning:
+                    warnings.append(warning)
+        if not results:
+            warnings.append("No evidence found for this query with the current filters")
+        return RetrievalResponse(
+            query=" | ".join(cleaned), mode="hybrid", results=results, filters=responses[0].filters,
+            config=config.to_dict(),
+            timings_ms={"queries": len(cleaned),
+                        "retrieval": round(sum(r.timings_ms.get("total", 0) for r in responses), 1)},
+            warnings=warnings)
 
     def stats(self) -> dict[str, Any]:
         r = self._retriever

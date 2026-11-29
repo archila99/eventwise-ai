@@ -134,8 +134,19 @@ blockquote.passage { margin: 0.4rem 0; padding: 0.5rem 0.8rem; border-left: 3px 
 .scope { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap; font-size: 0.85rem; margin-bottom: 0.45rem; }
 .scope label { color: var(--muted); }
 .scope select { max-width: 22rem; padding: 0.3rem 0.5rem; font-size: 0.85rem; }
+.code-entry { margin-bottom: 0.45rem; }
+.code-entry summary { cursor: pointer; font-family: var(--sans); font-size: 0.85rem; color: var(--muted); }
+.code-tools { display: flex; gap: 0.45rem; align-items: center; margin: 0.35rem 0; font-size: 0.85rem; }
+.code-tools label { color: var(--muted); font-family: var(--sans); }
+.code-entry textarea {
+  font-family: var(--mono); white-space: pre; tab-size: 4; min-height: 6rem; max-height: 18rem;
+}
 .compose-row { display: flex; gap: 0.6rem; align-items: flex-end; }
 .compose-row textarea { min-height: 3rem; max-height: 14rem; }
+.user-code {
+  font-family: var(--mono); white-space: pre; overflow-x: auto; background: var(--code-bg);
+  padding: 0.5rem 0.7rem; border-radius: 0.4rem; margin: 0.45rem 0 0; font-size: 0.86rem;
+}
 .status { margin: 0.3rem 0 0; color: var(--muted); font-size: 0.82rem; font-family: var(--sans); min-height: 1em; }
 .inline-note { display: grid; gap: 0.4rem; margin-top: 0.6rem; padding: 0.6rem; border: 1px dashed var(--line); border-radius: 0.6rem; }
 

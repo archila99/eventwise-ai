@@ -14,6 +14,7 @@ from .db.connection import Database, NotFound
 from .db.repositories import ConversationRepository, SettingsRepository
 from .library.search import LibraryIndex, SearchFilters
 from .llm import LLMError, LLMProvider, LLMResult, create_provider
+from .code_analysis import analyse_code
 from .rag import Final, RagPipeline, RuntimeConfig, code_claim_warnings, finalize
 from .settings import Settings
 
@@ -95,25 +96,35 @@ class ChatService:
             return self._providers[model]
 
     # ------------------------------------------------------------ asking
-    def ask(self, conversation_id: int, question: str, filters: SearchFilters | None = None) -> dict[str, Any]:
+    def ask(self, conversation_id: int, question: str, filters: SearchFilters | None = None,
+            code: str | None = None, language: str | None = None) -> dict[str, Any]:
         final = None
-        for event in self.ask_stream(conversation_id, question, filters):
+        for event in self.ask_stream(conversation_id, question, filters, code=code, language=language):
             if event["type"] in ("done", "error"):
                 final = event
         assert final is not None
         return final
 
     def ask_stream(self, conversation_id: int, question: str, filters: SearchFilters | None = None,
-                   regenerate_question_id: int | None = None) -> Iterator[dict[str, Any]]:
-        question = normalise_question(question) if regenerate_question_id is None else question
+                   regenerate_question_id: int | None = None, code: str | None = None,
+                   language: str | None = None) -> Iterator[dict[str, Any]]:
         if regenerate_question_id is None:
+            question = normalise_question(question)
+            code = code if code and code.strip() else None
+            language = (language or "").strip() or None
+            if language and language.lower() in {"auto", "detect"}:
+                language = None
             if not question:
                 raise ValueError("Enter a question.")
             if not self.conversations.exists(conversation_id):
                 raise NotFound(f"conversation {conversation_id}")
-            question_id = self.conversations.add_user_message(conversation_id, question)
+            question_id = self.conversations.add_user_message(conversation_id, question, code, language)
         else:
             question_id = regenerate_question_id
+            stored = self.conversations.message(question_id)
+            question = stored["content"]
+            code = stored.get("code")
+            language = stored.get("code_language")
         yield {"type": "meta", "conversation_id": conversation_id, "question_id": question_id}
         cfg = self.runtime()
         filters = filters or SearchFilters()
@@ -123,8 +134,15 @@ class ChatService:
         try:
             provider = self.provider(cfg.llm_model)
             vision = "vision" in provider.capabilities(cfg.llm_model)
-            yield {"type": "stage", "stage": "retrieving" if not history else "understanding follow-up"}
-            prepared = self.pipeline.prepare(question, history, conv.get("summary"), filters, cfg, provider, vision)
+            analysis = None
+            if code:
+                yield {"type": "stage", "stage": "analysing code"}
+                begun = time.perf_counter()
+                analysis = analyse_code(question, code, language, history, provider, cfg)
+                analysis.elapsed_ms = round((time.perf_counter() - begun) * 1000, 1)
+            yield {"type": "stage", "stage": "retrieving" if not history or code else "understanding follow-up"}
+            prepared = self.pipeline.prepare(question, history, conv.get("summary"), filters, cfg, provider, vision,
+                                            code, language, analysis)
             yield {"type": "sources", "retrieval_query": prepared.retrieval_query,
                    "sources": [e.preview() for e in prepared.evidence]}
             yield {"type": "stage", "stage": "generating"}
@@ -138,13 +156,16 @@ class ChatService:
             final: Final = finalize(result.content, prepared.evidence)
             if result.done_reason == "length":
                 final.warnings.append("The answer reached the output token limit and may be incomplete.")
-            final.warnings.extend(code_claim_warnings(question, final.content))
+            examined = f"{question}\n{code}" if code else question
+            final.warnings.extend(code_claim_warnings(examined, final.content))
             if final.sufficiency == "sufficient" and any("should not call the statements sufficient" in item
                                                          for item in final.warnings):
                 final.sufficiency = "partial"
             request_id = uuid.uuid4().hex[:12]
+            llm_calls = 1 + (1 if analysis is not None else 0) + (1 if "condense" in prepared.timings_ms else 0)
             metadata = {"request_id": request_id, "warnings": prepared.warnings + final.warnings,
-                        "filters": filters.to_dict(),
+                        "filters": filters.to_dict(), "llm_calls": llm_calls,
+                        "code_analysis": analysis.to_dict() if analysis is not None else None,
                         "timings_ms": {**prepared.timings_ms, **result.timings_ms,
                                        "total": round((time.perf_counter() - started) * 1000, 1)},
                         "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,

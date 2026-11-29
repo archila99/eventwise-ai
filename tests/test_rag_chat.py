@@ -1,6 +1,7 @@
 """Citation validation, prompt construction, follow-ups, regeneration and failure handling."""
 
 import io
+import json
 
 import pytest
 
@@ -132,6 +133,81 @@ def test_contradictory_code_claims_are_stored_as_warnings(chat_env):
     assert message["metadata"]["request_id"]
     assert "Checks on the pasted statements" in provider.calls[-1][-1].content
     assert "\nFOR UPDATE;" in ConversationRepository(db).get(cid)["messages"][0]["content"]
+
+
+def test_code_question_analyses_once_and_keeps_the_snippet(chat_env):
+    _, db, service, provider = chat_env
+    provider.replies = [
+        json.dumps({"language": "java", "intent": "why a copy is returned", "concepts": ["encapsulation"],
+                    "identifiers": ["getAreas", "List.copyOf"], "queries": ["copy of an internal collection"]}),
+        "It returns a copy [S1].\nSTATUS: partial",
+    ]
+    code = "public List<Area> getAreas() {\n    return List.copyOf(areas.values());\n}"
+    cid = ConversationRepository(db).create()
+    message = service.ask(cid, "Why return a copy?", code=code, language="Java")["message"]
+    assert len(provider.calls) == 2
+    assert "Do not answer" in provider.calls[0][0].content
+    assert code in provider.calls[1][-1].content
+    stored = ConversationRepository(db).get(cid)["messages"][0]
+    assert stored["code"] == code and stored["code_language"] == "Java"
+    assert message["metadata"]["llm_calls"] == 2
+    assert message["metadata"]["code_analysis"]["source"] == "model"
+
+
+def test_plain_question_does_not_analyse_code(chat_env):
+    _, db, service, provider = chat_env
+    cid = ConversationRepository(db).create()
+    message = service.ask(cid, "How does the recursive fib function work?")["message"]
+    assert len(provider.calls) == 1
+    assert message["metadata"]["llm_calls"] == 1
+    assert message["metadata"]["code_analysis"] is None
+
+
+def test_bad_analysis_json_still_answers(chat_env):
+    _, db, service, provider = chat_env
+    provider.replies = ["not json", "See the snippet [S1].\nSTATUS: partial"]
+    code = "def f():\n    return 1\n"
+    cid = ConversationRepository(db).create()
+    message = service.ask(cid, "What does this return?", code=code)["message"]
+    assert message["metadata"]["code_analysis"]["source"] == "fallback"
+    assert any("usable JSON" in w for w in message["metadata"]["warnings"])
+    assert code in provider.calls[-1][-1].content
+    assert ConversationRepository(db).get(cid)["messages"][0]["code"] == code
+
+
+def test_follow_up_sees_the_previous_snippet_without_another_analysis(chat_env):
+    _, db, service, provider = chat_env
+    provider.replies = [
+        json.dumps({"language": "python", "intent": "what f returns", "concepts": ["return"],
+                    "identifiers": ["f"], "queries": ["return value"]}),
+        "It returns 1 [S1].\nSTATUS: partial",
+        "what does f return",
+        "Still 1 [S1].\nSTATUS: partial",
+    ]
+    code = "def f():\n    return 1\n"
+    cid = ConversationRepository(db).create()
+    service.ask(cid, "What does this return?", code=code)
+    service.ask(cid, "And if it is called twice?")
+    assert len(provider.calls) == 4
+    condense = provider.calls[2][-1].content
+    assert "def f():" in condense and "    return 1" in condense
+
+
+def test_sql_in_the_code_field_is_checked_against_the_answer(chat_env):
+    from tests.test_code_claims import QUESTION, WRONG
+
+    code, _, question = QUESTION.partition("\n\nExplain")
+    question = "Explain" + question
+    _, db, service, provider = chat_env
+    provider.replies = [
+        json.dumps({"language": "sql", "intent": "is the lock enough", "concepts": ["locking"],
+                    "identifiers": ["FOR UPDATE"], "queries": ["select for update lost update"]}),
+        WRONG + "\nSTATUS: sufficient",
+    ]
+    cid = ConversationRepository(db).create()
+    message = service.ask(cid, question.strip(), code=code.strip("\n"))["message"]
+    assert message["sufficiency"] == "partial"
+    assert any("should not call the statements sufficient" in w for w in message["metadata"]["warnings"])
 
 
 def test_llm_failure_is_saved_as_error_message(chat_env):

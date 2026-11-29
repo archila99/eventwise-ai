@@ -162,7 +162,7 @@ def test_conversation_regenerate_supersedes_and_keeps_history(db):
     old = next(m for m in everything if m["id"] == first)
     assert old["superseded"] == 1 and old["citations"][0]["locator"] == "p. 1"
     assert convs.history(cid) == [{"question_id": q, "question": "What is Observer?", "answer_id": second,
-                                   "answer": "New"}]
+                                   "answer": "New", "code": None, "language": None}]
     convs.rename(cid, "  Observer   pattern ")
     assert convs.get(cid)["title"] == "Observer pattern"
     convs.delete(cid)
