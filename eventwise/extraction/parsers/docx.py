@@ -18,6 +18,7 @@ from docx.document import Document as DocxDocument
 from lxml import etree
 
 from ..captions import Caption, match_by_adjacency, parse_caption
+from ..code import CODE_STYLE, guess_language, is_mono_font
 from ...models import (
     CaptionMatch,
     CellMerge,
@@ -153,6 +154,18 @@ def _all_runs_bold(p) -> bool:
     return bool(runs) and all(_on_off(r.find(f"{_q('w:rPr')}/{_q('w:b')}")) for r in runs)
 
 
+def _all_runs_mono(p) -> bool:
+    runs = [r for r in p.iter(_q("w:r")) if "".join(t.text or "" for t in r.iter(W_T)).strip()]
+    if not runs:
+        return False
+    for r in runs:
+        fonts = r.find(f"{_q('w:rPr')}/{_q('w:rFonts')}")
+        names = [fonts.get(_q(f"w:{a}")) or "" for a in ("ascii", "hAnsi", "cs")] if fonts is not None else []
+        if not any(is_mono_font(n) for n in names):
+            return False
+    return True
+
+
 @dataclass
 class _Pending:
     """An element before captions and section paths are resolved."""
@@ -171,6 +184,7 @@ class _DocxParser:
         self.items: list[_Pending] = []
         self.paragraph_index = 0
         self.table_index = 0
+        self._last_code_block: int | None = None
         self.uses_heading_styles = any(
             _heading_level(p, _style_name(p, self.styles)) not in (None, 0)
             for p in self.document.element.body.iter(W_P)
@@ -222,6 +236,12 @@ class _DocxParser:
             self.doc.add_issue("unmapped_symbol", f"Symbol font characters kept as placeholders: {content.symbols}",
                                severity="info", block=block_index)
 
+        code_style = bool(CODE_STYLE.search(style))
+        if (code_style or (text and _all_runs_mono(p))) and _heading_level(p, style) is None:
+            self._code_line(raw.rstrip(), block_index, location)
+            text = ""
+        elif text:
+            self._last_code_block = None
         if text:
             level = _heading_level(p, style)
             heading_source = "style" if level is not None else None
@@ -251,6 +271,21 @@ class _DocxParser:
             self._image(rid, block_index, n, location)
         for n, rid in enumerate(content.charts, 1):
             self._chart(rid, block_index, n, location)
+
+    def _code_line(self, line: str, block_index: int, location: dict) -> None:
+        """Consecutive code paragraphs form one code element; whitespace is kept exactly."""
+        last = self.items[-1] if self.items else None
+        if last is not None and last.kind == "code" and self._last_code_block == block_index - 1:
+            last.element.text += "\n" + line
+            last.element.raw_text = last.element.text
+        elif line.strip():
+            self.items.append(_Pending("code", Element(
+                element_id=f"{self.short}:b{block_index}:c", kind="code", order=0, text=line, raw_text=line,
+                location={**location},
+            )))
+        else:
+            return
+        self._last_code_block = block_index
 
     # ---------------------------------------------------------- tables
 
@@ -493,6 +528,9 @@ class _DocxParser:
                 element.section_path = [t for _, t in stack]
             if element.kind in ("table", "figure") and element.caption_match is None:
                 element.caption_match = CaptionMatch("unmatched")
+            if element.kind == "code":
+                element.text = element.raw_text = element.text.rstrip("\n")
+                element.location["language"] = guess_language(element.text)
             element.order = order
             order += 1
             self.doc.elements.append(element)

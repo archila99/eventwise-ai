@@ -81,6 +81,32 @@ class SentenceTransformerEmbedder:
         return normalise_rows(vectors)
 
 
+class LockedEmbedder:
+    """Serialises ``encode`` calls so the ingestion worker and queries can share one model."""
+
+    def __init__(self, inner: Embedder):
+        import threading
+
+        self.inner = inner
+        self._lock = threading.Lock()
+
+    @property
+    def name(self) -> str:
+        return self.inner.name
+
+    @property
+    def dim(self) -> int:
+        return self.inner.dim
+
+    @property
+    def loaded(self) -> bool:
+        return getattr(self.inner, "_model", True) is not None
+
+    def encode(self, texts: Sequence[str], batch_size: int = 64) -> np.ndarray:
+        with self._lock:
+            return self.inner.encode(texts, batch_size)
+
+
 def cosine_scores(query: np.ndarray, matrix: np.ndarray) -> np.ndarray:
     """Cosine similarity of one normalised query against normalised rows."""
     if matrix.size == 0:

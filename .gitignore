@@ -88,3 +88,6 @@ docs/ARCHITECTURE_PLAN.md
 # Ground-truth evaluation answers
 eval/retrieval_gold.json
 eval/qa_gold.json
+
+# Local application state: database, stored documents, extracted content, backups, logs
+var/

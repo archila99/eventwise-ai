@@ -26,7 +26,7 @@ from typing import Any
 from ..extraction.captions import find_label_mentions, label_key, mention_offsets
 from ..config import IndexConfig
 
-UNITS_VERSION = "units-v3"  # bump when unit construction changes, to invalidate cached embeddings
+UNITS_VERSION = "units-v4"  # bump when unit construction changes, to invalidate cached embeddings
 
 _LEADER_LINE = re.compile(r"(?:\.\s?){4,}\s*\S{0,6}\s*$|\u2026{2,}\s*\S{0,6}\s*$")
 _BAD_TITLE = re.compile(r"^(untitled|document\d*|microsoft word\b.*|.*\.(docx?|pdf))$", re.IGNORECASE)
@@ -234,6 +234,8 @@ class _DocUnits:
                 units.extend(self._table(e))
             elif kind == "figure":
                 units.append(self._figure(e))
+            elif kind == "code":
+                units.extend(self._code(e))
             else:
                 units.extend(self._text(e))
         return units
@@ -252,6 +254,32 @@ class _DocUnits:
         n = len(pieces)
         return [IndexUnit(unit_id=f"{e['element_id']}#c{i}", content=p, part=f"chunk {i + 1}/{n}",
                           navigation=navigation, **base) for i, p in enumerate(pieces)]
+
+    def _code(self, e: dict[str, Any]) -> list[IndexUnit]:
+        """Code keeps its line breaks and indentation; long listings split on line boundaries."""
+        cfg = self.config
+        text = (e.get("raw_text") or e["text"]).rstrip()
+        base = self._base(e)
+        if not text.strip():
+            return [IndexUnit(unit_id=e["element_id"], content="", low_text=True, **base)]
+        lines = text.split("\n")
+        pieces: list[str] = []
+        start = 0
+        while start < len(lines):
+            end, words = start, 0
+            while end < len(lines) and (end == start or (words + len(lines[end].split()) <= cfg.max_unit_words
+                                                         and end - start < cfg.max_code_lines)):
+                words += len(lines[end].split())
+                end += 1
+            pieces.append("\n".join(lines[start:end]))
+            if end >= len(lines):
+                break
+            start = max(start + 1, end - cfg.code_overlap_lines)
+        if len(pieces) == 1:
+            return [IndexUnit(unit_id=e["element_id"], content=text, **base)]
+        n = len(pieces)
+        return [IndexUnit(unit_id=f"{e['element_id']}#c{i}", content=p, part=f"chunk {i + 1}/{n}", **base)
+                for i, p in enumerate(pieces)]
 
     def _table(self, e: dict[str, Any]) -> list[IndexUnit]:
         cfg = self.config

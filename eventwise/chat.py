@@ -1,0 +1,180 @@
+"""Conversations: persistent questions, answers, citations, follow-ups and regeneration."""
+
+from __future__ import annotations
+
+import logging
+import threading
+import time
+from dataclasses import asdict, fields
+from typing import Any, Iterator
+
+from .db.connection import Database, NotFound
+from .db.repositories import ConversationRepository, SettingsRepository
+from .library.search import LibraryIndex, SearchFilters
+from .llm import LLMError, LLMProvider, LLMResult, create_provider
+from .rag import Final, RagPipeline, RuntimeConfig, finalize
+from .settings import Settings
+
+log = logging.getLogger(__name__)
+
+RUNTIME_LIMITS: dict[str, tuple[Any, Any]] = {
+    "temperature": (0.0, 2.0), "num_ctx": (2048, 131072), "max_tokens": (64, 8192), "top_k": (1, 30),
+    "candidate_k": (10, 500), "rrf_k": (1, 200), "bm25_weight": (0.0, 5.0), "dense_weight": (0.0, 5.0),
+    "history_turns": (0, 12),
+}
+SUMMARISE_AFTER_TURNS = 6
+
+
+class ChatService:
+    def __init__(self, settings: Settings, db: Database, index: LibraryIndex,
+                 provider_factory=create_provider):
+        self.settings = settings
+        self.db = db
+        self.index = index
+        self.conversations = ConversationRepository(db)
+        self.settings_repo = SettingsRepository(db)
+        self.pipeline = RagPipeline(index)
+        self._provider_factory = provider_factory
+        self._providers: dict[str, LLMProvider] = {}
+        self._lock = threading.Lock()
+
+    # ------------------------------------------------------------ configuration
+    def runtime(self) -> RuntimeConfig:
+        stored = self.settings_repo.all()
+        base = RuntimeConfig(llm_model=self.settings.llm_model, temperature=self.settings.llm_temperature,
+                             num_ctx=self.settings.llm_num_ctx, max_tokens=self.settings.llm_max_output_tokens)
+        known = {f.name for f in fields(RuntimeConfig)}
+        values = {**asdict(base), **{k: v for k, v in stored.items() if k in known}}
+        return RuntimeConfig(**values)
+
+    def update_runtime(self, values: dict[str, Any]) -> RuntimeConfig:
+        known = {f.name: f for f in fields(RuntimeConfig)}
+        clean: dict[str, Any] = {}
+        for key, value in values.items():
+            if key not in known:
+                raise ValueError(f"Unknown setting: {key}")
+            if key == "llm_model":
+                value = str(value).strip()
+                if not value or len(value) > 200:
+                    raise ValueError("Model name is required.")
+            elif key in ("condense_followups", "use_vision"):
+                value = bool(value)
+            else:
+                low, high = RUNTIME_LIMITS[key]
+                value = type(low)(value)
+                if not low <= value <= high:
+                    raise ValueError(f"{key} must be between {low} and {high}.")
+            clean[key] = value
+        self.settings_repo.update(clean)
+        return self.runtime()
+
+    def provider(self, model: str | None = None) -> LLMProvider:
+        model = model or self.runtime().llm_model
+        with self._lock:
+            if model not in self._providers:
+                self._providers[model] = self._provider_factory(self.settings, model)
+            return self._providers[model]
+
+    # ------------------------------------------------------------ asking
+    def ask(self, conversation_id: int, question: str, filters: SearchFilters | None = None) -> dict[str, Any]:
+        final = None
+        for event in self.ask_stream(conversation_id, question, filters):
+            if event["type"] in ("done", "error"):
+                final = event
+        assert final is not None
+        return final
+
+    def ask_stream(self, conversation_id: int, question: str, filters: SearchFilters | None = None,
+                   regenerate_question_id: int | None = None) -> Iterator[dict[str, Any]]:
+        question = " ".join(question.split()) if regenerate_question_id is None else question
+        if regenerate_question_id is None:
+            if not question:
+                raise ValueError("Enter a question.")
+            if not self.conversations.exists(conversation_id):
+                raise NotFound(f"conversation {conversation_id}")
+            question_id = self.conversations.add_user_message(conversation_id, question)
+        else:
+            question_id = regenerate_question_id
+        yield {"type": "meta", "conversation_id": conversation_id, "question_id": question_id}
+        cfg = self.runtime()
+        filters = filters or SearchFilters()
+        history = self.conversations.history(conversation_id, before_message_id=question_id)
+        conv = self.conversations.get(conversation_id)
+        started = time.perf_counter()
+        try:
+            provider = self.provider(cfg.llm_model)
+            vision = "vision" in provider.capabilities(cfg.llm_model)
+            yield {"type": "stage", "stage": "retrieving" if not history else "understanding follow-up"}
+            prepared = self.pipeline.prepare(question, history, conv.get("summary"), filters, cfg, provider, vision)
+            yield {"type": "sources", "retrieval_query": prepared.retrieval_query,
+                   "sources": [e.preview() for e in prepared.evidence]}
+            yield {"type": "stage", "stage": "generating"}
+            result: LLMResult | None = None
+            for item in self.pipeline.generate(prepared, provider, cfg):
+                if isinstance(item, LLMResult):
+                    result = item
+                else:
+                    yield {"type": "token", "text": item}
+            assert result is not None
+            final: Final = finalize(result.content, prepared.evidence)
+            if result.done_reason == "length":
+                final.warnings.append("The answer reached the output token limit and may be incomplete.")
+            metadata = {"warnings": prepared.warnings + final.warnings, "filters": filters.to_dict(),
+                        "timings_ms": {**prepared.timings_ms, **result.timings_ms,
+                                       "total": round((time.perf_counter() - started) * 1000, 1)},
+                        "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,
+                        "prompt_chars": prepared.prompt_chars, "sources_considered": len(prepared.evidence),
+                        "provider": provider.name, "images": sum(len(m.images) for m in prepared.messages)}
+            message_id = self.conversations.add_assistant_message(
+                conversation_id, question_id, final.content, sufficiency=final.sufficiency, model=result.model,
+                retrieval_query=prepared.retrieval_query, metadata=metadata, citations=final.citations)
+            log.info("answer_saved", extra={"event": "answer_saved", "conversation_id": conversation_id,
+                                            "message_id": message_id, "sufficiency": final.sufficiency,
+                                            "citations": len(final.citations)})
+            yield {"type": "done", "message": self._message(conversation_id, message_id)}
+            self._maybe_summarise(conversation_id)
+        except LLMError as exc:
+            log.warning("answer_failed", extra={"event": "answer_failed", "error": str(exc)})
+            message_id = self.conversations.add_assistant_message(
+                conversation_id, question_id, exc.user_message, status="error", model=cfg.llm_model,
+                metadata={"error": str(exc)})
+            yield {"type": "error", "message": exc.user_message, "status_code": exc.status_code,
+                   "answer": self._message(conversation_id, message_id)}
+
+    def regenerate_stream(self, answer_id: int, filters: SearchFilters | None = None) -> Iterator[dict[str, Any]]:
+        answer = self.conversations.message(answer_id)
+        if answer["role"] != "assistant" or not answer["reply_to_id"]:
+            raise ValueError("Only answers can be regenerated.")
+        question = self.conversations.message(answer["reply_to_id"])
+        if filters is None:
+            saved = (answer.get("metadata") or {}).get("filters") or {}
+            filters = SearchFilters(**{k: saved.get(k) or ([] if k != "language" else None)
+                                       for k in ("document_ids", "tag_ids", "language", "kinds")})
+        yield from self.ask_stream(answer["conversation_id"], question["content"], filters,
+                                   regenerate_question_id=question["id"])
+
+    def _message(self, conversation_id: int, message_id: int) -> dict[str, Any]:
+        conv = self.conversations.get(conversation_id)
+        return next(m for m in conv["messages"] if m["id"] == message_id)
+
+    def _maybe_summarise(self, conversation_id: int) -> None:
+        cfg = self.runtime()
+        history = self.conversations.history(conversation_id)
+        if len(history) < SUMMARISE_AFTER_TURNS:
+            return
+        older = history[:-cfg.history_turns] if cfg.history_turns else history
+        if not older:
+            return
+        conv = self.conversations.get(conversation_id)
+        if (conv.get("summary_message_id") or 0) >= older[-1]["question_id"]:
+            return
+
+        def run() -> None:
+            try:
+                summary = self.pipeline.summarise(older, self.provider(cfg.llm_model))
+                if summary:
+                    self.conversations.set_summary(conversation_id, summary, older[-1]["question_id"])
+            except Exception:
+                log.exception("conversation summary failed")
+
+        threading.Thread(target=run, name="eventwise-summary", daemon=True).start()
