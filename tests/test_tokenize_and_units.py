@@ -12,6 +12,13 @@ def test_tokenize_keeps_identifiers_and_parts():
     assert {"cw", "agr", "ces"} <= set(tokens)
 
 
+def test_camel_case_parts_are_indexed_for_code_only():
+    code = tokenize("client = HttpClient(); getUserFromCache(client)", camel_parts=True)
+    assert {"getuserfromcache", "user", "cache", "httpclient", "http", "client"} <= set(code)
+    assert tokenize("LLMs and PhD on arXiv", camel_parts=True) == tokenize("llms and phd on arxiv")
+    assert tokenize("SynthLLM-8B on GitHub") == tokenize("synthllm-8b on github")
+
+
 def test_tokenize_canonicalises_numbers_and_money():
     assert "176400" in tokenize("Total contract value £176,400 ex VAT")
     assert "50400" in tokenize("£50,400.00")

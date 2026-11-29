@@ -42,9 +42,10 @@ MODES = ("hybrid", "bm25", "dense")
 class KeywordIndex:
     """BM25 over unit search texts (built in memory from the stored units)."""
 
-    def __init__(self, texts: Sequence[str]):
+    def __init__(self, texts: Sequence[str], is_code: Sequence[bool] | None = None):
         self.n = len(texts)
-        tokens = [tokenize(t) for t in texts]
+        code = is_code or [False] * self.n
+        tokens = [tokenize(t, camel_parts=c) for t, c in zip(texts, code)]
         self._bm25 = BM25Okapi(tokens) if self.n else None
 
     def scores(self, query: str) -> np.ndarray:
@@ -177,7 +178,7 @@ class HybridRetriever:
                                  f"{index.embedder_name}; dense retrieval disabled. Re-run indexing.")
             self.embedder = None
         start = time.perf_counter()
-        self.keyword = KeywordIndex([u.search_text for u in self.units])
+        self.keyword = KeywordIndex([u.search_text for u in self.units], [u.kind == "code" for u in self.units])
         self.build_seconds = time.perf_counter() - start
 
         self.kind_arr = np.array([u.kind for u in self.units])

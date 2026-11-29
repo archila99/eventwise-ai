@@ -8,7 +8,7 @@ Keeps identifiers and numbers searchable:
 Programming terms are kept as well:
 - language names with symbols or a single letter: ``C++``, ``C#``, ``F#``, ``C``, ``R``;
 - identifiers with underscores (``snake_case_name``, ``__init__``) keep the whole
-  identifier and its parts; camelCase/PascalCase names (``getUserById``) add their parts;
+  identifier and its parts; in code, camelCase/PascalCase names (``getUserById``) add their parts;
 - control-flow keywords (``for``, ``while``, ``if``, ``not``, ``do``, ``this``) are not stopwords.
 
 Words are lower-cased, accent-folded and lightly singularised. The same
@@ -72,12 +72,15 @@ def _word(token: str) -> str | None:
 
 
 def _camel_parts(original: str) -> list[str]:
+    """Parts of real identifiers only: ``LLMs``, ``PhD``, ``arXiv`` and ``LinkedIn`` are not split."""
     if not _CAMEL.search(original):
         return []
-    return [p.lower() for p in _CAMEL_PART.findall(original)]
+    parts = [p.lower() for p in _CAMEL_PART.findall(original) if len(p) >= 3]
+    return parts if len(parts) >= 2 else []
 
 
-def tokenize(text: str) -> list[str]:
+def tokenize(text: str, camel_parts: bool = False) -> list[str]:
+    """``camel_parts`` is for code: in prose, names like ``GitHub`` or ``SynthLLM`` should stay whole."""
     tokens: list[str] = []
     for match in _TOKEN.finditer(_fold(text)):
         original = match.group(0)
@@ -102,7 +105,7 @@ def tokenize(text: str) -> list[str]:
             word = _word(core)
             if word:
                 tokens.append(word)
-            for part in _camel_parts(original):
+            for part in _camel_parts(original) if camel_parts else ():
                 word = _word(part)
                 if word and word != core:
                     tokens.append(word)
