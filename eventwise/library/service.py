@@ -112,30 +112,73 @@ class LibraryService:
             except UploadRejected as exc:
                 results.append(UploadResult(raw_name or "(unnamed)", "rejected", str(exc)))
                 continue
-            existing = self.repo.find_version_by_sha(received.sha256)
-            if existing:
-                self.store.discard(received)
-                results.append(UploadResult(
-                    received.display_name, "duplicate",
-                    f"Already in the library as '{existing['title']}' (version {existing['version_number']}); "
-                    "it was not processed again.", existing["document_id"], existing["id"]))
-                continue
-            rel = self.store.commit(received, self.settings.data_dir)
             try:
-                with self.db.transaction() as conn:
+                results.append(self._accept(received, document_id, version_label))
+            except Exception:
+                self.store.discard(received)
+                raise
+        return results
+
+    def _accept(self, received, document_id: int | None, version_label: str | None) -> UploadResult:
+        """Claim one hash under a transaction lock, then queue processing outside it.
+
+        The lock closes the gap where two identical uploads both see no row, both
+        store the file, and the loser deletes the winner's copy on the unique-constraint error.
+        """
+        outcome = ""
+        doc_id = version_id = None
+        with self.db.transaction() as conn:
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))", (received.sha256,))
+            row = conn.execute(
+                "SELECT v.id, v.document_id, v.version_number, v.status, v.stored_path, d.title "
+                "FROM document_versions v JOIN documents d ON d.id = v.document_id "
+                "WHERE v.content_sha256 = ?", (received.sha256,)).fetchone()
+            if row is not None and row["status"] != "failed":
+                outcome = "duplicate"
+                doc_id, version_id = row["document_id"], row["id"]
+                title, number = row["title"], row["version_number"]
+            elif row is not None:
+                outcome = "retry"
+                doc_id, version_id = row["document_id"], row["id"]
+                target = self.settings.data_dir / row["stored_path"]
+                if not target.is_file():
+                    self.store.commit(received, self.settings.data_dir)
+                conn.execute(
+                    "UPDATE document_versions SET status = 'queued', stage = 'queued', progress = 0, error = NULL "
+                    "WHERE id = ?", (version_id,))
+            else:
+                outcome = "queued"
+                rel = self.store.commit(received, self.settings.data_dir)
+                try:
                     doc_id, version_id = self.repo.create_version(
                         conn, title=Path(received.display_name).stem.replace("_", " ").strip() or received.display_name,
                         original_filename=received.display_name, sha256=received.sha256, stored_path=rel,
                         file_type=received.file_type, size_bytes=received.size, document_id=document_id,
                         label=version_label)
-            except Exception:
-                (self.settings.data_dir / rel).unlink(missing_ok=True)
-                raise
-            self._enqueue(version_id)
-            results.append(UploadResult(received.display_name, "queued", "Queued for processing.", doc_id, version_id))
+                except Exception:
+                    self._remove_unreferenced(rel)
+                    raise
+        self.store.discard(received)
+        if outcome == "duplicate":
+            return UploadResult(
+                received.display_name, "duplicate",
+                f"Already in the library as '{title}' (version {number}); it was not processed again.",
+                doc_id, version_id)
+        self._enqueue(version_id)
+        if outcome == "retry":
+            message = ("Previous processing failed. The same file was queued again and was not stored a second time.")
+        else:
+            message = "Queued for processing."
             log.info("upload_queued", extra={"event": "upload_queued", "version_id": version_id,
                                              "document_id": doc_id, "bytes": received.size})
-        return results
+        return UploadResult(received.display_name, "queued", message, doc_id, version_id)
+
+    def _remove_unreferenced(self, rel: str) -> None:
+        """Delete a stored original only when no version row points at it."""
+        with self.db.read() as conn:
+            owned = conn.execute("SELECT 1 FROM document_versions WHERE stored_path = ?", (rel,)).fetchone()
+        if owned is None:
+            (self.settings.data_dir / rel).unlink(missing_ok=True)
 
     def import_file(self, path: Path, source: str = "cli") -> UploadResult:
         with path.open("rb") as fh:

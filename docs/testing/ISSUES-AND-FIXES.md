@@ -1,5 +1,18 @@
 # Issues and fixes
 
+## 5. Concurrent identical uploads could delete the stored file
+
+- Reproduction: two uploads of the same bytes both passed `find_version_by_sha` before either inserted. Both moved a temp file onto `documents/<aa>/<sha>.<ext>`. The second insert hit `content_sha256` UNIQUE, and the exception handler deleted that path.
+- Expected: one document, one file, no extraction of the duplicate. A failed version can be queued again from the same bytes without a second copy.
+- Actual: the check was not locked to the insert. A failed version was reported as a duplicate and was not retried.
+- Severity: high for a double submit. The single-request duplicate path already worked.
+- Component: `LibraryService.upload`.
+- Fix: claim the hash with `pg_advisory_xact_lock` in the same transaction as the insert. On a unique-constraint error, delete the file only when no version row references it. A `failed` row is set back to `queued`.
+- Regression: `tests/test_library.py` (same bytes, renamed file, same name with different bytes, one request with two copies, two threads, edit, delete-and-upload, failed retry).
+- Verification: those tests passed. The live library was not used.
+
+
+
 ## 4. Pre-PostgreSQL cache left on disk
 
 - Inspection: `.cache` was 230 MB. `.cache/models` is 87 MB of `all-MiniLM-L6-v2` and is what `SentenceTransformerEmbedder` loads. `.cache/index` was a 17 MB file index of 75 competition documents, updated 2026-10-25, with no Designing Data-Intensive Applications entry. `.cache/index-previous` was 16 MB. `.cache/extracted` was 107 MB of that corpus. The rest was scratch scripts, a smoke directory, `synthetic.pdf` and three PNGs.

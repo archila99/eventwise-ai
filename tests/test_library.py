@@ -1,7 +1,9 @@
 """Upload, persistence, duplicates, processing, failure recovery and restart behaviour."""
 
+import hashlib
 import io
 import json
+import threading
 
 import pytest
 
@@ -57,6 +59,17 @@ def test_upload_process_and_persist(env, tmp_path):
     service.stop()
 
 
+def _counts(db):
+    with db.read() as conn:
+        return {name: conn.execute(f"SELECT COUNT(*) FROM {name}").fetchone()[0]
+                for name in ("documents", "document_versions", "chunks", "embeddings")}
+
+
+def _stored_files(settings):
+    root = settings.documents_dir
+    return sorted(p.relative_to(settings.data_dir).as_posix() for p in root.rglob("*") if p.is_file())
+
+
 def test_duplicate_upload_is_detected_without_reprocessing(env, tmp_path):
     _, db, embedder, service = env
     pdf = make_code_pdf(tmp_path / "a.pdf")
@@ -68,6 +81,128 @@ def test_duplicate_upload_is_detected_without_reprocessing(env, tmp_path):
     service.wait_idle(30)
     assert embedder.calls == calls
     assert len(DocumentRepository(db).list_documents()) == 1
+    service.stop()
+
+
+def test_exact_duplicates_are_claimed_once(env, tmp_path):
+    """Same bytes are one document, whether the name changes, the request repeats, or two uploads race."""
+    settings, db, embedder, service = env
+    pdf = make_code_pdf(tmp_path / "a.pdf")
+    data = pdf.read_bytes()
+    first = _upload(service, pdf)
+    _process_all(service)
+    before = _counts(db)
+    files = _stored_files(settings)
+    calls = embedder.calls
+
+    again = _upload(service, pdf)
+    renamed = _upload(service, pdf, "other-name.pdf")
+    pair = service.upload([("one.pdf", io.BytesIO(data)), ("two.pdf", io.BytesIO(data))])
+    assert again.status == renamed.status == "duplicate"
+    assert again.document_id == renamed.document_id == first.document_id
+    assert [r.status for r in pair] == ["duplicate", "duplicate"]
+    assert _counts(db) == before and _stored_files(settings) == files and embedder.calls == calls
+
+    fresh = make_code_pdf(tmp_path / "fresh.pdf")
+    fresh.write_bytes(fresh.read_bytes() + b"\n% fresh pair\n")
+    pair_first = service.upload([
+        ("left.pdf", io.BytesIO(fresh.read_bytes())),
+        ("right.pdf", io.BytesIO(fresh.read_bytes())),
+    ])
+    assert [r.status for r in pair_first] == ["queued", "duplicate"]
+    assert pair_first[0].document_id == pair_first[1].document_id
+    assert len(_stored_files(settings)) == 2
+
+    # Both threads pass hashing, then only one may store the file.
+    other = make_code_pdf(tmp_path / "b.pdf")
+    other.write_bytes(other.read_bytes() + b"\n% second document\n")
+    other_sha = hashlib.sha256(other.read_bytes()).hexdigest()
+    barrier = threading.Barrier(2)
+    original = service.store.commit
+    both_committed = []
+
+    def commit(upload, data_dir):
+        if upload.sha256 == other_sha:
+            try:
+                barrier.wait(1)
+                both_committed.append(True)
+            except threading.BrokenBarrierError:
+                pass
+        return original(upload, data_dir)
+
+    service.store.commit = commit
+    results = []
+
+    def run():
+        results.append(service.upload([("race.pdf", io.BytesIO(other.read_bytes()))])[0])
+
+    threads = [threading.Thread(target=run), threading.Thread(target=run)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert both_committed == []
+    assert sorted(r.status for r in results) == ["duplicate", "queued"]
+    assert len({r.document_id for r in results}) == 1
+    _process_all(service)
+    assert _counts(db)["documents"] == 3
+    assert len(_stored_files(settings)) == 3
+    version = DocumentRepository(db).version(results[0].version_id)
+    assert (settings.data_dir / version["stored_path"]).is_file()
+    service.stop()
+
+
+def test_same_filename_and_a_changed_file_are_different_documents(env, tmp_path):
+    settings, db, embedder, service = env
+    pdf = make_code_pdf(tmp_path / "notes.pdf")
+    first = _upload(service, pdf, "notes.pdf")
+    changed = tmp_path / "changed.pdf"
+    changed.write_bytes(pdf.read_bytes() + b"\n% edited\n")
+    second = _upload(service, changed, "notes.pdf")
+    _process_all(service)
+    assert first.status == second.status == "queued"
+    assert first.document_id != second.document_id
+    assert _counts(db)["documents"] == 2
+    assert _counts(db)["chunks"] == _counts(db)["embeddings"] > 0
+    assert len(_stored_files(settings)) == 2
+    assert embedder.calls == 2
+    service.stop()
+
+
+def test_reupload_after_delete_processes_again(env, tmp_path):
+    settings, db, embedder, service = env
+    pdf = make_code_pdf(tmp_path / "a.pdf")
+    first = _upload(service, pdf)
+    _process_all(service)
+    service.delete_document(first.document_id)
+    assert _counts(db)["documents"] == 0 and _stored_files(settings) == []
+    calls = embedder.calls
+    second = _upload(service, pdf, "a.pdf")
+    _process_all(service)
+    assert second.status == "queued" and second.document_id != first.document_id
+    assert DocumentRepository(db).version(second.version_id)["status"] == "ready"
+    assert _counts(db)["documents"] == 1 and _counts(db)["chunks"] > 0
+    assert len(_stored_files(settings)) == 1 and embedder.calls == calls + 1
+    service.stop()
+
+
+def test_reupload_of_a_failed_document_retries_without_a_second_copy(env, tmp_path):
+    settings, db, embedder, service = env
+    bad = tmp_path / "broken.pdf"
+    bad.write_bytes(b"%PDF-1.4\n" + b"garbage" * 50)
+    first = _upload(service, bad)
+    _process_all(service)
+    repo = DocumentRepository(db)
+    assert repo.version(first.version_id)["status"] == "failed"
+    files = _stored_files(settings)
+    retry = _upload(service, bad, "renamed.pdf")
+    assert retry.status == "queued" and retry.version_id == first.version_id
+    assert "not stored a second time" in retry.message
+    assert _counts(db)["documents"] == 1 and _stored_files(settings) == files
+    service.wait_idle(30)
+    assert repo.version(first.version_id)["attempts"] == 2
+    assert repo.version(first.version_id)["status"] == "failed"
+    assert embedder.calls == 0
     service.stop()
 
 
