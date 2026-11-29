@@ -23,17 +23,21 @@ Context: `docs/audit/` (read-only audit, 00–19). Backlog order: `docs/audit/18
 | 4 | FastAPI rewrite + security middleware (Host/Origin checks, custom header on unsafe methods, size limits, CSP) | Done, tested |
 | 5 | Frontend (chat / library / learning / settings, safe Markdown, highlight.js vendored, source viewer) | Done; browser-checked |
 | 6 | Admin CLI (migrate, status, backup, verify, import, import-legacy, reprocess) and scripts (setup/start/stop/health/backup) | Done, tested |
-| 7 | Legacy import, SQLite copy into Postgres, end-to-end run, benchmarks | SQLite copy verified: 76 documents, 6,551 chunks and embeddings, 5 messages, 5 citations. `var/eventwise.db` kept. QA eval script not re-run |
+| 7 | Legacy import, SQLite copy into Postgres, end-to-end run, benchmarks | SQLite copy verified: 76 documents, 6,551 chunks and embeddings, 5 messages, 5 citations. `var/eventwise.db` kept. QA eval script not re-run. The live library is now document 77 only (the user deleted the imported set and uploaded one book). Do not delete it |
+| 8 | E2E audit: baseline, concurrency regression, generation checks | In progress. Suite 194 passed / 25 skipped / 15.88 s. Live ticket-counter question reproduced and retested. Docs in `docs/testing/`. Playwright, retrieval metrics, and the 40-question set are not done |
 
 ## Verified facts (this machine)
 
 - Ollama 0.35.1 at `127.0.0.1:11434`; `qwen3.5:9b-q4_K_M` pulled (capabilities: completion, thinking, tools, vision); `llama3:latest` also installed.
 - Real inference through `eventwise.llm.OllamaProvider`: 23 prompt tokens, 37 output tokens, 3.6 s total including 2.3 s model load (one run, not a benchmark).
-- Test suite: 233 passed (`HF_HUB_OFFLINE=1 .venv/bin/python -m pytest -p no:cacheprovider -q`) against `eventwise_test` on port 5433.
-- App database `eventwise` on `127.0.0.1:5433`. `docker compose up -d db`. Health after restart: 76 documents, 6,551 embeddings, schema 1, Ollama `qwen3.5:9b-q4_K_M`.
+- Test suite after the concurrency checks: 194 passed, 25 skipped, 15.88 s (`HF_HUB_OFFLINE=1 .venv/bin/python -m pytest -p no:cacheprovider -q`) against `eventwise_test` on port 5433. The older "233 passed" figure is stale.
+- App database `eventwise` on `127.0.0.1:5433`. Health on 29 Nov 2026: 1 document (id 77, ready, 613 pages), 6,065 embeddings, schema 1, Ollama `qwen3.5:9b-q4_K_M`, `num_ctx` 16384.
+- Live ticket-counter answer before the generation change claimed the unchecked SQL was sufficient (19.0 s, retrieval 54.1 ms). After statement checks it says the SQL is not sufficient (18.47 s). Gaps remain; see `docs/testing/LLM-EVALUATION.md`.
+- `EVENTWISE_DIAGNOSTICS=1` stores the prompt on the answer. Leave it unset on the live app.
 
 ## Resume instructions
 
 1. `git status` on `feature/local-learning-platform`; read this file.
 2. Run tests: `HF_HUB_OFFLINE=1 .venv/bin/python -m pytest -p no:cacheprovider -q`.
-3. Continue with the first milestone not marked Done.
+3. Continue with milestone 8: Playwright against a test server (do not delete document 77), then the 40-question set and a fresh retrieval run. Read `docs/testing/FINAL-REPORT.md` before repeating the ticket-counter investigation.
+4. The live app must be restarted after prompt changes (`scripts/stop.sh && scripts/start.sh`). That leaves Ollama and the Docker database running.

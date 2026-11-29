@@ -185,6 +185,23 @@ def test_regenerate_and_conversation_management(env, tmp_path):
         assert c.get("/api/documents").json()["documents"] == []
 
 
+def test_multiline_question_keeps_line_breaks(env):
+    settings, provider = env
+    question = "BEGIN;\n\nSELECT available\nFROM events\nWHERE id = 101\nFOR UPDATE;\n\nExplain this."
+    with _client(settings, provider) as c:
+        cid = c.post("/api/conversations", json={}, headers=H).json()["id"]
+        done = c.post(f"/api/conversations/{cid}/messages?stream=false",
+                      json={"question": question}, headers=H).json()
+        assert done["type"] == "done"
+        stored = c.get(f"/api/conversations/{cid}").json()["messages"][0]["content"]
+        assert "SELECT available\nFROM events\nWHERE id = 101\nFOR UPDATE;" in stored
+        assert "SELECT available\nFROM events" in provider.calls[-1][-1].content
+        evidence = done["message"]["metadata"]["evidence"]
+        assert "request_id" in done["message"]["metadata"]
+        assert "prompt" not in done["message"]["metadata"]
+        assert all("passage" not in item for item in evidence)
+
+
 def test_model_unavailable_is_reported(env):
     from eventwise.llm import LLMUnavailable
 

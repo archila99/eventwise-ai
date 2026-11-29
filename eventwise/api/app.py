@@ -25,7 +25,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 
-from ..chat import ChatService
+from ..chat import ChatService, normalise_question
 from ..db import Database, IntegrityViolation, NotFound, apply_migrations, migration_status
 from ..db.repositories import ConversationRepository, DocumentRepository, LearningRepository
 from ..library.search import LibraryIndex, SearchFilters
@@ -512,7 +512,7 @@ def create_app(settings: Settings | None = None, embedder=None, provider_factory
         chat: ChatService = st(request).chat
         if not chat.conversations.exists(conversation_id):
             raise NotFound(f"conversation {conversation_id}")
-        question = " ".join(body.question.split())
+        question = normalise_question(body.question)
         if not question:
             raise HTTPException(400, "Enter a question.")
         events = chat.ask_stream(conversation_id, question, body.filters.to_filters())

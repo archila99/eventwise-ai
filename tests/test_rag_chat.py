@@ -9,7 +9,7 @@ from eventwise.db.repositories import ConversationRepository, DocumentRepository
 from eventwise.library.search import LibraryIndex, SearchFilters
 from eventwise.library.service import LibraryService
 from eventwise.llm import LLMUnavailable
-from eventwise.rag import Evidence, finalize, strip_markers
+from eventwise.rag import Evidence, code_claim_warnings, finalize, strip_markers
 from tests.platform_helpers import FakeEmbedder, FakeProvider, make_db, make_settings
 from tests.test_code_extraction import make_code_pdf
 
@@ -83,6 +83,7 @@ def test_ask_persists_answer_with_citations(chat_env):
     assert "<sources>" in prompt[-1].content and prompt[-1].content.rstrip().endswith(
         "How does the recursive fib function work?")
     assert "def fib(n):" in prompt[-1].content
+    assert "Checks on the pasted statements" not in prompt[-1].content
     stored = convs.get(cid)
     assert [m["role"] for m in stored["messages"]] == ["user", "assistant"]
     assert stored["messages"][1]["citations"][0]["passage"]
@@ -116,6 +117,21 @@ def test_regenerate_supersedes_previous_answer(chat_env):
     visible = convs.get(cid)["messages"]
     assert [m["id"] for m in visible if m["role"] == "assistant"] == [second["id"]]
     assert len([m for m in visible if m["role"] == "user"]) == 1
+
+
+def test_contradictory_code_claims_are_stored_as_warnings(chat_env):
+    from tests.test_code_claims import QUESTION, WRONG
+
+    _, db, service, provider = chat_env
+    provider.replies = [WRONG + "\nSTATUS: sufficient"]
+    cid = ConversationRepository(db).create()
+    message = service.ask(cid, QUESTION)["message"]
+    assert code_claim_warnings(QUESTION, message["content"])
+    assert message["metadata"]["warnings"]
+    assert message["sufficiency"] == "partial"
+    assert message["metadata"]["request_id"]
+    assert "Checks on the pasted statements" in provider.calls[-1][-1].content
+    assert "\nFOR UPDATE;" in ConversationRepository(db).get(cid)["messages"][0]["content"]
 
 
 def test_llm_failure_is_saved_as_error_message(chat_env):

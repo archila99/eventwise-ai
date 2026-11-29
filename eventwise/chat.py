@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 import time
+import uuid
 from dataclasses import asdict, fields
 from typing import Any, Iterator
 
@@ -12,7 +14,7 @@ from .db.connection import Database, NotFound
 from .db.repositories import ConversationRepository, SettingsRepository
 from .library.search import LibraryIndex, SearchFilters
 from .llm import LLMError, LLMProvider, LLMResult, create_provider
-from .rag import Final, RagPipeline, RuntimeConfig, finalize
+from .rag import Final, RagPipeline, RuntimeConfig, code_claim_warnings, finalize
 from .settings import Settings
 
 log = logging.getLogger(__name__)
@@ -23,6 +25,23 @@ RUNTIME_LIMITS: dict[str, tuple[Any, Any]] = {
     "history_turns": (0, 12),
 }
 SUMMARISE_AFTER_TURNS = 6
+
+
+def normalise_question(text: str) -> str:
+    """Trim each line but keep the line breaks of pasted code and SQL."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
+    lines = [" ".join(line.split()) for line in text.split("\n")]
+    out: list[str] = []
+    blank = 0
+    for line in lines:
+        if not line:
+            blank += 1
+            if blank == 1:
+                out.append("")
+        else:
+            blank = 0
+            out.append(line)
+    return "\n".join(out).strip()
 
 
 class ChatService:
@@ -86,7 +105,7 @@ class ChatService:
 
     def ask_stream(self, conversation_id: int, question: str, filters: SearchFilters | None = None,
                    regenerate_question_id: int | None = None) -> Iterator[dict[str, Any]]:
-        question = " ".join(question.split()) if regenerate_question_id is None else question
+        question = normalise_question(question) if regenerate_question_id is None else question
         if regenerate_question_id is None:
             if not question:
                 raise ValueError("Enter a question.")
@@ -119,18 +138,29 @@ class ChatService:
             final: Final = finalize(result.content, prepared.evidence)
             if result.done_reason == "length":
                 final.warnings.append("The answer reached the output token limit and may be incomplete.")
-            metadata = {"warnings": prepared.warnings + final.warnings, "filters": filters.to_dict(),
+            final.warnings.extend(code_claim_warnings(question, final.content))
+            if final.sufficiency == "sufficient" and any("should not call the statements sufficient" in item
+                                                         for item in final.warnings):
+                final.sufficiency = "partial"
+            request_id = uuid.uuid4().hex[:12]
+            metadata = {"request_id": request_id, "warnings": prepared.warnings + final.warnings,
+                        "filters": filters.to_dict(),
                         "timings_ms": {**prepared.timings_ms, **result.timings_ms,
                                        "total": round((time.perf_counter() - started) * 1000, 1)},
                         "prompt_tokens": result.prompt_tokens, "completion_tokens": result.completion_tokens,
                         "prompt_chars": prepared.prompt_chars, "sources_considered": len(prepared.evidence),
-                        "provider": provider.name, "images": sum(len(m.images) for m in prepared.messages)}
+                        "provider": provider.name, "images": sum(len(m.images) for m in prepared.messages),
+                        "evidence": [{"marker": item.marker, "locator": item.locator, "section": item.section,
+                                      "score": item.score, "kind": item.kind} for item in prepared.evidence]}
+            if os.environ.get("EVENTWISE_DIAGNOSTICS") == "1":
+                metadata["prompt"] = [{"role": message.role, "content": message.content}
+                                      for message in prepared.messages]
             message_id = self.conversations.add_assistant_message(
                 conversation_id, question_id, final.content, sufficiency=final.sufficiency, model=result.model,
                 retrieval_query=prepared.retrieval_query, metadata=metadata, citations=final.citations)
-            log.info("answer_saved", extra={"event": "answer_saved", "conversation_id": conversation_id,
-                                            "message_id": message_id, "sufficiency": final.sufficiency,
-                                            "citations": len(final.citations)})
+            log.info("answer_saved", extra={"event": "answer_saved", "request_id": request_id,
+                                            "conversation_id": conversation_id, "message_id": message_id,
+                                            "sufficiency": final.sufficiency, "citations": len(final.citations)})
             yield {"type": "done", "message": self._message(conversation_id, message_id)}
             self._maybe_summarise(conversation_id)
         except LLMError as exc:

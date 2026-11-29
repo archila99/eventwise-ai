@@ -22,7 +22,7 @@ from .library.search import LibraryIndex, SearchFilters
 from .llm import ChatMessage, GenerationOptions, LLMError, LLMProvider, LLMResult
 
 CHARS_PER_TOKEN = 3.2  # conservative for code-heavy text
-SYSTEM_TOKENS = 700
+SYSTEM_TOKENS = 900
 MAX_PASSAGE_CHARS = 3500
 MAX_HISTORY_ANSWER_CHARS = 900
 
@@ -35,8 +35,13 @@ Rules:
 4. If the sources do not contain enough information, say so plainly and state what is missing. If sources disagree, describe the disagreement and cite each side.
 5. When showing code from a source, copy it exactly in a fenced code block with the language name. Label any code you write yourself as your own illustration.
 6. Write in Markdown. Be accurate and clear for a learner; avoid filler.
-7. Earlier turns of the conversation are context only. Answer just the latest question and do not repeat earlier answers; refer back to them briefly if needed.
-8. The very last line must be exactly one of:
+7. When the user pastes code or SQL, explain those statements. Do not describe a safer version as if it were the code they pasted. Say what the statements do, then which checks they omit.
+8. Name a mechanism by what the code does. SELECT FOR UPDATE takes a pessimistic row lock. Optimistic concurrency control checks a version at write time and does not hold a lock while the caller decides. Do not call a row lock optimistic.
+9. A row lock blocks conflicting locks and updates. It does not by itself stop another transaction from reading the row with an ordinary SELECT. Do not claim that it does unless a source says so.
+10. Lost updates, dirty reads, non-repeatable reads, phantoms and write skew are different anomalies. Do not describe two of them as the same thing.
+11. A lock serialises conflicting writers. It does not enforce a business rule the statements never test. If a counter is changed with no test that the new value is allowed, say that the lock does not supply that test.
+12. Earlier turns of the conversation are context only. Answer just the latest question and do not repeat earlier answers; refer back to them briefly if needed.
+13. The very last line must be exactly one of:
 STATUS: sufficient
 STATUS: partial
 STATUS: insufficient
@@ -223,6 +228,58 @@ def render_sources(evidence: list[Evidence], image_markers: dict[str, str]) -> s
     return "<sources>\n" + "\n\n".join(blocks) + "\n</sources>"
 
 
+def code_observations(question: str) -> list[str]:
+    """Facts about pasted SQL, derived from the statements rather than one example."""
+    notes: list[str] = []
+    if re.search(r"\bFOR\s+UPDATE\b", question, re.IGNORECASE):
+        notes.append("The pasted SQL uses SELECT FOR UPDATE. That is a pessimistic row lock. "
+                     "It blocks conflicting locks and updates. An ordinary SELECT can still read the row. "
+                     "Do not call this optimistic concurrency control.")
+    if re.search(r"\bSET\s+\w+\s*=\s*\w+\s*-\s*\d+", question, re.IGNORECASE) and not re.search(
+            r"WHERE[^\n;]*(>=|<=|>|<)\s*\d+|CHECK\s*\(", question, re.IGNORECASE):
+        notes.append("The pasted UPDATE subtracts from a counter, and its WHERE clause does not test the result. "
+                     "The lock does not add that test. The stored value can become negative. "
+                     "Do not call these statements sufficient to enforce the missing rule.")
+    return notes
+
+
+def code_claim_warnings(question: str, answer: str) -> list[str]:
+    """Flag claims that contradict the statements the user pasted.
+
+    The checks look at the shape of the pasted SQL and the wording of the answer.
+    They do not special-case one question.
+    """
+    warnings: list[str] = []
+    upper = question.upper()
+    lower = answer.lower()
+    if "FOR UPDATE" in upper:
+        calls_optimistic = re.search(r"optimistic (concurrency|locking|control)", lower)
+        calls_pessimistic = re.search(r"pessimistic", lower)
+        if calls_optimistic and not calls_pessimistic:
+            warnings.append("The pasted SQL uses SELECT FOR UPDATE, which is a pessimistic row lock. The answer describes it as optimistic concurrency control.")
+        blocks_readers = re.search(r"no other.{0,80}read", lower) or re.search(
+            r"(prevent|block|stop)s?.{0,40}(ordinary|normal|plain|other|concurrent).{0,20}select", lower)
+        allows_readers = re.search(
+            r"can still read|still (be )?read|does not (block|prevent|stop).{0,40}(read|select)|"
+            r"(ordinary|non-locking) select.{0,40}(still|allowed|possible|proceed)", lower)
+        if blocks_readers and not allows_readers:
+            warnings.append("The answer says the row lock stops other transactions from reading the row. An ordinary SELECT is still allowed.")
+    conflated = re.search(r".{0,60}(lost updates?.{0,40}write skew|write skew.{0,40}lost updates?).{0,60}", lower)
+    if conflated and re.search(r"interchangeable|equivalent|identical|the same", conflated.group(0)) and not re.search(
+            r"different|distinct|not the same", conflated.group(0)):
+        warnings.append("Lost updates and write skew are different anomalies. The answer treats them as the same.")
+    decrement = re.search(r"SET\s+\w+\s*=\s*\w+\s*-\s*\d+", upper)
+    guarded = re.search(r"WHERE[^\n;]*(>=|<=|>|<)\s*\d+|CHECK\s*\(", question, re.IGNORECASE)
+    claims_safe = re.search(r"\b(sufficient|enough)\b.{0,80}(prevent|avoid|stop)|prevent(s|ed|ing)? oversell", lower)
+    denies_safe = re.search(
+        r"not sufficient|insufficient|does not (fully )?(prevent|stop|guarantee)|does not by itself|"
+        r"is not enough|can (still )?become negative|can go negative|no check|without (a |an )?(check|condition|guard)",
+        lower)
+    if decrement and not guarded and claims_safe and not denies_safe:
+        warnings.append("The pasted update changes a counter without a condition that keeps it valid. The lock does not add that check, so the answer should not call the statements sufficient.")
+    return warnings
+
+
 def finalize(raw: str, evidence: list[Evidence]) -> Final:
     warnings: list[str] = []
     status_match = None
@@ -343,7 +400,9 @@ class RagPipeline:
                     image_markers[element_id] = by_key[element_id].marker
 
         label = "Latest question (answer only this)" if history_msgs else "Question"
-        user = f"{summary_text}{render_sources(evidence, image_markers)}\n\n{label}: {question}"
+        notes = code_observations(question)
+        note_block = ("Checks on the pasted statements:\n" + "\n".join(f"- {note}" for note in notes) + "\n\n") if notes else ""
+        user = f"{summary_text}{render_sources(evidence, image_markers)}\n\n{note_block}{label}: {question}"
         messages = [ChatMessage("system", SYSTEM_PROMPT), *history_msgs, ChatMessage("user", user, images)]
         return Prepared(question=question, retrieval_query=query, evidence=evidence, messages=messages,
                         warnings=warnings, timings_ms=timings, prompt_chars=sum(len(m.content) for m in messages))
