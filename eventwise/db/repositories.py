@@ -247,7 +247,7 @@ class DocumentRepository:
             args.append(status)
         sql = (
             "SELECT d.*, lv.id AS latest_version_id, lv.status, lv.stage, lv.progress, lv.error, lv.file_type, "
-            "lv.page_count, lv.original_filename, lv.version_number, lv.extractor_version, lv.stats, "
+            "lv.page_count, lv.size_bytes, lv.original_filename, lv.version_number, lv.extractor_version, lv.stats, "
             "(SELECT COUNT(*) FROM document_versions vc WHERE vc.document_id = d.id) AS version_count "
             "FROM documents d JOIN document_versions lv ON lv.id = ("
             "  SELECT id FROM document_versions vv WHERE vv.document_id = d.id ORDER BY version_number DESC LIMIT 1)"

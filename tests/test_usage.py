@@ -56,7 +56,12 @@ def test_reasoning_tokens_are_recorded_and_not_priced_twice(tmp_path):
             "reasoning_tokens, estimated_cost_usd FROM api_usage WHERE id = ?", (reservation,)).fetchone()
     assert (row[0], row[1], row[2], row[3], row[4]) == (1000, 400, 100, 100, 40)
     assert float(row[5]) == expected
-    assert estimate_cost("gpt-6.2-sol", 1000, 400, 100, settings, 100) == expected
+    summary = book.summary()
+    assert summary["month_input_tokens"] == 1000
+    assert summary["month_output_tokens"] == 100
+    assert summary["month_reasoning_tokens"] == 40
+    assert summary["models"][0]["model"] == "gpt-6.2-sol"
+    assert summary["models"][0]["avg_duration_ms"] == 20.0
 
 
 def test_routing_analysis_rewrite_and_answer(tmp_path):

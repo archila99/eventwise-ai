@@ -140,11 +140,31 @@ class UsageBook:
                     "SELECT COALESCE(SUM(estimated_cost_usd), 0) FROM api_usage "
                     "WHERE conversation_id = ? AND status = 'success'", (conversation_id,)).fetchone()
                 conversation_cost = float(crow[0] or 0)
+            totals = conn.execute(
+                "SELECT COALESCE(SUM(input_tokens), 0), COALESCE(SUM(output_tokens), 0), "
+                "COALESCE(SUM(reasoning_tokens), 0), AVG(duration_ms) FROM api_usage "
+                "WHERE created_at >= ? AND status = 'success'", (month,)).fetchone()
+            groups = conn.execute(
+                "SELECT model, operation, COUNT(*), COALESCE(SUM(input_tokens), 0), "
+                "COALESCE(SUM(output_tokens), 0), COALESCE(SUM(estimated_cost_usd), 0), AVG(duration_ms) "
+                "FROM api_usage WHERE created_at >= ? AND status = 'success' "
+                "GROUP BY model, operation ORDER BY model, operation", (month,)).fetchall()
+        models = [{
+            "model": row[0], "operation": row[1], "calls": int(row[2]),
+            "input_tokens": int(row[3]), "output_tokens": int(row[4]),
+            "cost_usd": round(float(row[5] or 0), 6),
+            "avg_duration_ms": None if row[6] is None else round(float(row[6]), 1),
+        } for row in groups]
         return {
             "month": datetime.now(timezone.utc).strftime("%Y-%m"),
             "month_cost_usd": round(month_cost, 6),
             "month_limit_usd": float(self.settings.monthly_limit_usd),
             "month_calls": month_calls,
+            "month_input_tokens": int(totals[0] or 0),
+            "month_output_tokens": int(totals[1] or 0),
+            "month_reasoning_tokens": int(totals[2] or 0),
+            "avg_duration_ms": None if totals[3] is None else round(float(totals[3]), 1),
+            "models": models,
             "conversation_cost_usd": None if conversation_cost is None else round(conversation_cost, 6),
             "disclaimer": "Estimated from configured token prices. This is not the OpenAI billing balance.",
         }

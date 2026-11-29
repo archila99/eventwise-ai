@@ -42,8 +42,70 @@ const SUFFICIENCY = {
 
 const state = {
   view: "chat", conversation: null, conversations: [], documents: [], tags: [], extractorVersion: null,
-  streaming: null, learnTab: "saved", libraryTimer: null,
+  streaming: null, learnTab: "saved", libraryTimer: null, scopeDocs: [], scopeTags: [],
 };
+
+const THEME_KEY = "eventwise-theme";
+const NAV_KEY = "eventwise-sidebar";
+
+function applyTheme(theme) {
+  const dark = theme === "dark";
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+  localStorage.setItem(THEME_KEY, dark ? "dark" : "light");
+  const button = $("theme-toggle");
+  button.textContent = dark ? "Light" : "Dark";
+  button.setAttribute("aria-pressed", dark ? "true" : "false");
+  button.setAttribute("aria-label", dark ? "Use light theme" : "Use dark theme");
+}
+
+function initTheme() {
+  const saved = localStorage.getItem(THEME_KEY);
+  const theme = saved || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  applyTheme(theme);
+}
+
+function setSidebar(open) {
+  document.body.classList.toggle("nav-collapsed", !open);
+  const button = $("sidebar-toggle");
+  button.setAttribute("aria-expanded", open ? "true" : "false");
+  button.setAttribute("aria-label", open ? "Hide conversations" : "Show conversations");
+  localStorage.setItem(NAV_KEY, open ? "open" : "closed");
+}
+
+function initSidebar() {
+  const saved = localStorage.getItem(NAV_KEY);
+  const narrow = matchMedia("(max-width: 800px)").matches;
+  setSidebar(saved ? saved === "open" : !narrow);
+}
+
+function autosize(el) {
+  if (!el) return;
+  el.style.height = "auto";
+  const max = el.id === "code" ? 288 : 192;
+  el.style.height = `${Math.min(el.scrollHeight, max)}px`;
+}
+
+function fmtBytes(n) {
+  const size = Number(n);
+  if (!Number.isFinite(size) || size < 0) return null;
+  if (size < 1024) return `${size} B`;
+  if (size < 1024 * 1024) return `${Math.round(size / 1024)} KB`;
+  return `${(size / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function askConfirm(message, okLabel = "Delete") {
+  const dialog = $("confirm");
+  $("confirm-text").textContent = message;
+  $("confirm-ok").textContent = okLabel;
+  dialog.showModal();
+  return new Promise((resolve) => {
+    const done = () => {
+      dialog.removeEventListener("close", done);
+      resolve(dialog.returnValue === "ok");
+    };
+    dialog.addEventListener("close", done);
+  });
+}
 
 // ================================================================ routing
 function route() {
@@ -55,6 +117,7 @@ function route() {
     loadConversations();
     loadScope();
     if (id && Number(id) !== state.conversation?.id) openConversation(Number(id));
+    else if (!id && !state.conversation) renderConversation();
   } else if (state.view === "library") loadLibrary();
   else if (state.view === "learning") loadLearning();
   else if (state.view === "settings") loadSettings();
@@ -66,16 +129,16 @@ async function refreshHealth() {
   const el = $("health");
   try {
     const hl = await api("/api/health");
-    let text = `${hl.llm.model}`;
+    let text = "Ready";
     let cls = "ok";
-    if (hl.llm.key_set === false) { text = "OpenAI API key is not set"; cls = "bad"; }
-    else if (!hl.llm.reachable) { text = hl.llm.error || "OpenAI is not reachable"; cls = "bad"; }
-    else if (!hl.llm.model_available) { text = `Model ${hl.llm.model} is not available`; cls = "bad"; }
-    else if (hl.embedder.error) { text = "Embedding model failed to load"; cls = "bad"; }
-    if (hl.database.processing) text += ` · processing ${hl.database.processing}`;
+    if (hl.llm.key_set === false) { text = "API key missing"; cls = "bad"; }
+    else if (!hl.llm.reachable) { text = "OpenAI unreachable"; cls = "bad"; }
+    else if (!hl.llm.model_available) { text = "Model unavailable"; cls = "bad"; }
+    else if (hl.embedder.error) { text = "Embeddings failed"; cls = "bad"; }
+    if (hl.database.processing) text = `Processing ${hl.database.processing}`;
     el.textContent = text;
     el.className = `health ${cls}`;
-    el.title = `Database: ${hl.database.documents ?? "?"} documents, ${hl.database.chunks ?? "?"} chunks · offline mode: ${hl.offline}`;
+    el.title = `${hl.llm.query_model || "query"} / ${hl.llm.model} · ${hl.database.documents ?? "?"} documents, ${hl.database.chunks ?? "?"} chunks`;
     return hl;
   } catch (err) {
     el.textContent = "Server unreachable";
@@ -101,16 +164,25 @@ async function loadConversations() {
 async function loadScope() {
   try {
     const [{ documents }, { tags }] = await Promise.all([api("/api/documents?status=ready"), api("/api/tags")]);
-    const sel = $("scope");
-    const current = sel.value;
-    const groups = [h("option", { value: "", text: `Whole library (${documents.length} documents)` })];
-    if (tags.length) groups.push(h("optgroup", { label: "Tag" },
-      tags.map((t) => h("option", { value: `tag:${t.id}`, text: `${t.name} (${t.kind}, ${t.documents})` }))));
-    if (documents.length) groups.push(h("optgroup", { label: "Document" },
-      documents.map((d) => h("option", { value: `doc:${d.id}`, text: d.title }))));
-    sel.replaceChildren(...groups);
-    sel.value = [...sel.options].some((o) => o.value === current) ? current : "";
+    state.scopeDocs = documents;
+    state.scopeTags = tags;
+    rebuildScope();
   } catch (err) { fail(err); }
+}
+
+function rebuildScope() {
+  const sel = $("scope");
+  const current = sel.value;
+  const q = $("scope-filter").value.trim().toLowerCase();
+  const tags = state.scopeTags.filter((t) => !q || t.name.toLowerCase().includes(q));
+  const documents = state.scopeDocs.filter((d) => !q || d.title.toLowerCase().includes(q));
+  const groups = [h("option", { value: "", text: `Entire library (${state.scopeDocs.length})` })];
+  if (tags.length) groups.push(h("optgroup", { label: "Tag" },
+    tags.map((t) => h("option", { value: `tag:${t.id}`, text: `${t.name} (${t.kind}, ${t.documents})` }))));
+  if (documents.length) groups.push(h("optgroup", { label: "Document" },
+    documents.map((d) => h("option", { value: `doc:${d.id}`, text: d.title }))));
+  sel.replaceChildren(...groups);
+  sel.value = [...sel.options].some((o) => o.value === current) ? current : "";
 }
 
 function currentFilters() {
@@ -126,6 +198,7 @@ function currentFilters() {
 async function openConversation(id) {
   try {
     state.conversation = await api(`/api/conversations/${id}`);
+    if (matchMedia("(max-width: 800px)").matches) setSidebar(false);
     renderConversation();
     loadConversations();
   } catch (err) {
@@ -152,7 +225,7 @@ function renderConversation() {
   if (!conv || !conv.messages.length) {
     box.append(h("div", { class: "empty-chat" },
       h("h2", { text: "Ask your library" }),
-      h("p", { text: "Questions are answered from the PDF and DOCX files in your library. The question, any code you attach, recent context and the retrieved passages are sent to OpenAI. The books stay on this computer. Every statement taken from a source carries a citation you can open." })));
+      h("p", { text: "Answers cite the books on this computer. Anything the library does not cover is marked as general knowledge. Enter sends a question. Shift+Enter starts a new line." })));
     return;
   }
   const lastAnswer = [...conv.messages].reverse().find((m) => m.role === "assistant");
@@ -171,7 +244,7 @@ function userNode(m) {
     bubble.append(h("pre", { class: "user-code" }, m.code));
     if (m.code_language) bubble.append(h("span", { class: "muted small", text: m.code_language }));
   }
-  return h("div", { class: "msg user" }, bubble);
+  return h("div", { class: "msg user" }, h("div", { class: "who", text: "You" }), bubble);
 }
 
 function citationButton(marker, lookup) {
@@ -183,7 +256,8 @@ function citationButton(marker, lookup) {
 }
 
 function sourceCard(c) {
-  const where = [c.edition || c.version_label, c.locator, c.section].filter(Boolean).join(" · ");
+  const where = [c.chapter && c.chapter !== c.section ? c.chapter : null, c.section,
+    c.locator || (c.page ? `p. ${c.page}` : null), c.edition || c.version_label].filter(Boolean).join(" · ");
   return h("li", { class: "source" },
     h("button", { type: "button", class: "cite", text: c.marker, onclick: () => openSource(c) }),
     h("div", {},
@@ -194,7 +268,8 @@ function sourceCard(c) {
 }
 
 function answerNode(m, { last = false, question = null } = {}) {
-  const node = h("div", { class: `msg assistant ${m.status === "error" ? "error" : ""}`, "data-id": m.id });
+  const node = h("div", { class: `msg assistant ${m.status === "error" ? "error" : ""}`, "data-id": m.id },
+    h("div", { class: "who", text: "EventWise" }));
   const cites = Object.fromEntries((m.citations || []).map((c) => [c.marker, c]));
   if (m.status === "error") {
     node.append(h("div", { class: "bubble" }, h("p", { text: m.content })));
@@ -208,7 +283,15 @@ function answerNode(m, { last = false, question = null } = {}) {
   }
   if (m.model) footer.append(h("span", { class: "muted small", text: m.model }));
   const cost = m.metadata && m.metadata.estimated_cost_usd;
-  if (cost != null) footer.append(h("span", { class: "muted small", title: "Estimated from configured token prices, not the OpenAI balance.", text: `est. $${Number(cost).toFixed(4)}` }));
+  if (cost != null) {
+    const meta = m.metadata || {};
+    const detail = [
+      meta.prompt_tokens != null ? `${meta.prompt_tokens} in / ${meta.completion_tokens || 0} out` : null,
+      meta.timings_ms && meta.timings_ms.total != null ? `${Math.round(meta.timings_ms.total)} ms` : null,
+      "Estimated from configured token prices, not the OpenAI balance.",
+    ].filter(Boolean).join(" · ");
+    footer.append(h("span", { class: "muted small", title: detail, text: `est. $${Number(cost).toFixed(4)}` }));
+  }
   const warnings = (m.metadata && m.metadata.warnings) || [];
   if (m.citations?.length) {
     node.append(h("ol", { class: "sources" }, m.citations.map(sourceCard)));
@@ -251,12 +334,27 @@ function noteEditor(container, link) {
 }
 
 function streamingNode() {
-  const node = h("div", { class: "msg assistant streaming" });
-  const status = h("p", { class: "stage muted", text: "Searching your library…" });
+  const node = h("div", { class: "msg assistant streaming" }, h("div", { class: "who", text: "EventWise" }));
+  const steps = h("div", { class: "steps", role: "status", "aria-live": "polite" });
   const bubble = h("div", { class: "bubble" });
   const sources = h("div", { class: "found muted small" });
-  node.append(status, sources, bubble);
-  return { node, status, bubble, sources };
+  node.append(steps, sources, bubble);
+  const seen = [];
+  const labels = {
+    "analysing code": "Reading the code",
+    "understanding follow-up": "Understanding the follow-up",
+    retrieving: "Searching the library",
+    generating: "Writing the answer",
+  };
+  const setStage = (stage) => {
+    const label = labels[stage] || stage;
+    if (!seen.includes(label)) seen.push(label);
+    steps.replaceChildren(...seen.map((name, i) => h("span", {
+      class: `step ${i === seen.length - 1 ? "active" : "done"}`, text: name,
+    })));
+  };
+  setStage("retrieving");
+  return { node, setStage, bubble, sources };
 }
 
 async function runStream(path, body, placeholder) {
@@ -273,19 +371,15 @@ async function runStream(path, body, placeholder) {
     ui.bubble.replaceChildren(renderMarkdown(text, {
       streaming: true, citation: (mk) => citationButton(mk, (x) => previews[x]),
     }));
-    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120;
+    const nearBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 140;
+    $("jump-latest").hidden = nearBottom;
     if (nearBottom) box.scrollTop = box.scrollHeight;
   };
   state.streaming = new AbortController();
   setBusy(true);
   try {
     await stream(path, body, (ev) => {
-      if (ev.type === "stage") ui.status.textContent = {
-        retrieving: "Searching your library…",
-        "understanding follow-up": "Understanding the follow-up…",
-        "analysing code": "Reading the code…",
-        generating: "Writing the answer with the local model…",
-      }[ev.stage] || ev.stage;
+      if (ev.type === "stage") ui.setStage(ev.stage);
       else if (ev.type === "sources") {
         previews = Object.fromEntries(ev.sources.map((s) => [s.marker, s]));
         const titles = [...new Set(ev.sources.map((s) => s.document_title))];
@@ -310,7 +404,7 @@ async function runStream(path, body, placeholder) {
 function setBusy(busy) {
   $("send").disabled = busy;
   $("send").textContent = busy ? "Answering…" : "Ask";
-  $("chat-status").textContent = busy ? "The local model is working. The answer is saved even if you switch views." : "";
+  $("chat-status").textContent = busy ? "Working on the question. The answer is saved if you switch views." : "";
 }
 
 async function send(e) {
@@ -339,6 +433,8 @@ async function send(e) {
     box.append(placeholder);
     input.value = "";
     codeEl.value = "";
+    autosize(input);
+    autosize(codeEl);
     await runStream(`/api/conversations/${state.conversation.id}/messages`, body, placeholder);
   } catch (err) { fail(err); }
 }
@@ -371,11 +467,17 @@ function elementNode(e, versionId, highlightKey) {
   return wrap;
 }
 
+function setViewer(open) {
+  $("viewer").hidden = !open;
+  document.body.classList.toggle("viewer-open", open);
+}
+
 async function openSource(c) {
-  const viewer = $("viewer");
-  viewer.hidden = false;
+  setViewer(true);
   $("viewer-title").textContent = c.document_title || "Source";
-  $("viewer-meta").textContent = [c.edition || c.version_label, c.locator || (c.page ? `p. ${c.page}` : ""), c.section].filter(Boolean).join(" · ");
+  const where = [c.chapter && c.chapter !== c.section ? c.chapter : null, c.section,
+    c.locator || (c.page ? `p. ${c.page}` : null), c.edition || c.version_label].filter(Boolean);
+  $("viewer-meta").textContent = where.join(" · ");
   const actions = $("viewer-actions");
   const body = $("viewer-body");
   actions.replaceChildren();
@@ -433,8 +535,8 @@ async function openSource(c) {
   if (hit) hit.scrollIntoView({ block: "center" });
 }
 
-$("viewer-close").addEventListener("click", () => ($("viewer").hidden = true));
-document.addEventListener("keydown", (e) => { if (e.key === "Escape") $("viewer").hidden = true; });
+$("viewer-close").addEventListener("click", () => setViewer(false));
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !$("viewer").hidden) setViewer(false); });
 
 // ================================================================ library
 async function loadLibrary() {
@@ -472,7 +574,8 @@ function documentNode(d) {
   const stats = d.stats || {};
   const edition = d.edition ? (/(ed\.?|edition|version|v\d)/i.test(d.edition) ? d.edition : `${d.edition} edition`) : null;
   const meta = [d.authors, edition, d.publisher, d.published_year,
-    d.file_type?.toUpperCase(), d.page_count && `${d.page_count} pages`, stats.chunks && `${stats.chunks} passages`,
+    d.file_type?.toUpperCase(), fmtBytes(d.size_bytes), d.page_count && `${d.page_count} pages`,
+    stats.chunks && `${stats.chunks} chunks`,
     stats.kinds?.code ? `${stats.kinds.code} code blocks` : null, d.version_count > 1 ? `${d.version_count} versions` : null].filter(Boolean).join(" · ");
   const item = h("li", { class: `doc ${d.status}` });
   const statusEl = h("span", { class: `badge ${d.status === "ready" ? "ok" : d.status === "failed" ? "bad" : "warn"}`, text: d.status });
@@ -502,7 +605,8 @@ function documentNode(d) {
     } }));
   }
   actions.append(h("button", { type: "button", class: "ghost danger", text: "Delete", onclick: async () => {
-    if (!confirm(`Delete “${d.title}” from the library? The stored file, its passages and embeddings are removed. Saved answers keep their quoted passages.`)) return;
+    const ok = await askConfirm(`Delete “${d.title}” from the library? The stored file, its passages and embeddings are removed. Saved answers keep their quoted passages.`);
+    if (!ok) return;
     try { await api(`/api/documents/${d.id}`, { method: "DELETE" }); toast("Document deleted."); loadLibrary(); } catch (err) { fail(err); }
   } }));
   item.append(actions);
@@ -648,7 +752,7 @@ function noteNode(n) {
       h("div", { class: "actions" },
         h("button", { type: "button", class: "ghost", text: "Edit", onclick: edit }),
         h("button", { type: "button", class: "ghost danger", text: "Delete", onclick: async () => {
-          if (!confirm("Delete this note?")) return;
+          if (!(await askConfirm("Delete this note?"))) return;
           try { await api(`/api/notes/${n.id}`, { method: "DELETE" }); loadLearning(); } catch (err) { fail(err); }
         } })));
   };
@@ -672,11 +776,36 @@ function money(value) {
   return value == null ? "—" : `$${Number(value).toFixed(4)}`;
 }
 
+function renderUsageBoard(usage) {
+  const board = $("usage-board");
+  if (!board) return;
+  if (!usage) { board.replaceChildren(); return; }
+  const limit = Number(usage.month_limit_usd) || 0;
+  const pct = limit ? Math.min(100, (Number(usage.month_cost_usd) / limit) * 100) : 0;
+  const bar = h("span", { class: "bar-fill" });
+  bar.style.width = `${pct}%`;
+  const rows = (usage.models || []).map((m) => h("tr", {},
+    h("td", { text: m.model }), h("td", { text: m.operation }), h("td", { text: String(m.calls) }),
+    h("td", { text: `${m.input_tokens} / ${m.output_tokens}` }),
+    h("td", { text: money(m.cost_usd) }),
+    h("td", { text: m.avg_duration_ms == null ? "—" : `${Math.round(m.avg_duration_ms)} ms` })));
+  board.replaceChildren(
+    h("div", { class: "spend" },
+      h("strong", { text: money(usage.month_cost_usd) }),
+      h("span", { class: "muted small", text: limit ? `of $${limit.toFixed(2)} this month` : "no monthly limit" })),
+    h("div", { class: "progress", title: "Share of the configured monthly limit" }, h("span", { class: "bar" }, bar)),
+    h("p", { class: "muted small", text: `${usage.month_input_tokens || 0} input tokens · ${usage.month_output_tokens || 0} output tokens · ${usage.month_reasoning_tokens || 0} reasoning · average ${usage.avg_duration_ms == null ? "—" : `${Math.round(usage.avg_duration_ms)} ms`}` }),
+    rows.length ? h("table", {},
+      h("thead", {}, h("tr", {}, ["Model", "Operation", "Calls", "Tokens in / out", "Cost", "Latency"].map((name) => h("th", { text: name })))),
+      h("tbody", {}, rows)) : null);
+}
+
 async function showUsage(conversationId) {
   try {
     const u = await api(`/api/usage${conversationId ? `?conversation_id=${conversationId}` : ""}`);
     const line = `This conversation ${money(u.conversation_cost_usd)} · this month ${money(u.month_cost_usd)}${u.month_limit_usd ? ` of $${Number(u.month_limit_usd).toFixed(2)}` : ""} (estimate, not the OpenAI balance)`;
     if (!state.streaming && state.conversation && state.conversation.id === conversationId) $("chat-status").textContent = line;
+    renderUsageBoard(u);
     return u;
   } catch (err) {
     return null;
@@ -706,9 +835,8 @@ async function loadSettings() {
       ["Extractor", hl.extractor_version]]);
   }
   if (usage) {
-    dl("usage-status", [["This month", `${money(usage.month_cost_usd)} across ${usage.month_calls} successful calls`],
-      ["Monthly limit", usage.month_limit_usd ? `$${Number(usage.month_limit_usd).toFixed(2)}` : "not set"],
-      ["Note", usage.disclaimer]]);
+    dl("usage-status", [["Successful calls", usage.month_calls], ["Note", usage.disclaimer]]);
+    renderUsageBoard(usage);
   }
   if (!settings) return;
   const form = $("settings-form");
@@ -743,21 +871,60 @@ async function saveSettings(e) {
 
 // ================================================================ wiring
 $("composer").addEventListener("submit", send);
-$("question").addEventListener("keydown", (e) => {
-  if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); $("composer").requestSubmit(); }
-});
+function submitOnEnter(e) {
+  const command = (e.metaKey || e.ctrlKey) && e.key === "Enter";
+  const plain = e.key === "Enter" && !e.shiftKey && !e.isComposing && e.target.id !== "code";
+  if (command || plain) { e.preventDefault(); $("composer").requestSubmit(); }
+}
+$("question").addEventListener("keydown", submitOnEnter);
+$("code").addEventListener("keydown", submitOnEnter);
+$("question").addEventListener("input", () => autosize($("question")));
+$("code").addEventListener("input", () => autosize($("code")));
 $("new-chat").addEventListener("click", newConversation);
 let searchTimer;
 $("chat-search").addEventListener("input", () => { clearTimeout(searchTimer); searchTimer = setTimeout(loadConversations, 250); });
-$("rename-chat").addEventListener("click", async () => {
-  const title = prompt("Conversation title", state.conversation.title);
-  if (!title || !title.trim()) return;
-  try { state.conversation = { ...state.conversation, ...(await api(`/api/conversations/${state.conversation.id}`, { method: "PATCH", body: { title: title.trim() } })) }; renderConversation(); loadConversations(); }
-  catch (err) { fail(err); }
+$("rename-chat").addEventListener("click", () => {
+  const title = $("chat-title");
+  if (title.querySelector("input")) return;
+  let closed = false;
+  const input = h("input", { value: state.conversation.title, maxlength: "120", "aria-label": "Conversation title" });
+  const finish = async (save) => {
+    if (closed) return;
+    closed = true;
+    const next = input.value.trim();
+    if (!save || !next || next === state.conversation.title) { renderConversation(); return; }
+    try {
+      state.conversation = { ...state.conversation, ...(await api(`/api/conversations/${state.conversation.id}`, { method: "PATCH", body: { title: next } })) };
+      renderConversation();
+      loadConversations();
+    } catch (err) { fail(err); renderConversation(); }
+  };
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); finish(true); }
+    if (e.key === "Escape") { e.preventDefault(); finish(false); }
+  });
+  input.addEventListener("blur", () => finish(true));
+  title.replaceChildren(input);
+  input.focus();
+  input.select();
 });
 $("delete-chat").addEventListener("click", async () => {
-  if (!confirm(`Delete “${state.conversation.title}” and all its messages? Saved answers are kept.`)) return;
+  if (!(await askConfirm(`Delete “${state.conversation.title}” and all its messages? Saved answers are kept.`))) return;
   try { await api(`/api/conversations/${state.conversation.id}`, { method: "DELETE" }); newConversation(); } catch (err) { fail(err); }
+});
+$("theme-toggle").addEventListener("click", () => applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark"));
+$("sidebar-toggle").addEventListener("click", () => setSidebar(document.body.classList.contains("nav-collapsed")));
+$("nav-backdrop").addEventListener("click", () => setSidebar(false));
+$("scope-filter").addEventListener("input", rebuildScope);
+$("jump-latest").addEventListener("click", () => {
+  const box = $("messages");
+  box.scrollTop = box.scrollHeight;
+  $("jump-latest").hidden = true;
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "/" && !e.metaKey && !e.ctrlKey && document.activeElement && !/^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement.tagName)) {
+    if (state.view === "chat") { e.preventDefault(); $("chat-search").focus(); }
+  }
 });
 
 $("pick-files").addEventListener("click", () => $("file-input").click());
@@ -785,6 +952,8 @@ $("note-form").addEventListener("submit", async (e) => {
 });
 $("settings-form").addEventListener("submit", saveSettings);
 
+initTheme();
+initSidebar();
 refreshHealth();
 setInterval(refreshHealth, 20000);
 route();

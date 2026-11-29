@@ -132,7 +132,8 @@ class Evidence:
         return {"marker": self.marker, "element_key": self.element_key, "version_id": self.version_id,
                 "document_id": self.document_id, "document_title": self.document_title,
                 "version_label": self.version_label, "edition": self.edition, "page": self.page,
-                "page_label": self.page_label, "section": self.section, "locator": self.locator,
+                "page_label": self.page_label, "section": self.section, "chapter": self.chapter,
+                "locator": self.locator,
                 "passage": self.passage[:1500], "kind": self.kind}
 
     def preview(self) -> dict[str, Any]:
