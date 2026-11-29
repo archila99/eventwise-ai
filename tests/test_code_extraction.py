@@ -105,3 +105,20 @@ def test_long_code_is_split_on_lines():
 ])
 def test_guess_language(code, language):
     assert guess_language(code) == language
+
+
+def test_pdf_listing_keeps_import_line_separated_by_blank_line(tmp_path):
+    pdf = pymupdf.open()
+    page = pdf.new_page()
+    page.insert_text((72, 72), "Coroutines run on an event loop.", fontname="helv", fontsize=11)
+    y = 100
+    for line in ["import asyncio", "", "async def main():", "    await asyncio.sleep(1)", "", "asyncio.run(main())"]:
+        page.insert_text((72, y), line, fontname="cour", fontsize=9.5)
+        y += 13
+    path = tmp_path / "listing.pdf"
+    pdf.save(path)
+    doc = extract_document(path)
+    code = [e for e in doc.elements if e.kind == "code"]
+    assert len(code) == 1
+    assert code[0].text.startswith("import asyncio\n\nasync def main():\n    await asyncio.sleep(1)")
+    assert not any(e.kind == "text" and "import asyncio" in e.text for e in doc.elements)

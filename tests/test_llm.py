@@ -111,3 +111,12 @@ def test_settings_from_env(tmp_path):
     assert s.data_dir == tmp_path and s.llm_model == "llama3:latest" and s.llm_num_ctx == 8192 and s.port == 8100
     assert s.database == tmp_path / "eventwise.db"
     assert "llm_api_key" not in s.public_dict() or not s.public_dict()["llm_api_key"]
+
+
+def test_third_party_telemetry_is_disabled_on_import():
+    import os
+
+    import eventwise  # noqa: F401
+
+    assert os.environ["ORT_DISABLE_TELEMETRY"] == "1"
+    assert os.environ["HF_HUB_DISABLE_TELEMETRY"] == "1"

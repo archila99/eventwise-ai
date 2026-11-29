@@ -22,8 +22,14 @@ if ! curl -fsS --max-time 3 http://127.0.0.1:11434/api/version >/dev/null; then
 fi
 
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
-nohup .venv/bin/python -m eventwise.api >>var/logs/server.out 2>&1 &
-echo $! >"$PIDFILE"
+# new session: the server keeps running after this terminal closes
+.venv/bin/python - "$PIDFILE" <<'EOF'
+import subprocess, sys
+log = open("var/logs/server.out", "ab")
+proc = subprocess.Popen([".venv/bin/python", "-m", "eventwise.api"], stdin=subprocess.DEVNULL, stdout=log,
+                        stderr=log, start_new_session=True)
+open(sys.argv[1], "w").write(str(proc.pid))
+EOF
 
 for _ in $(seq 1 60); do
   if curl -fsS --max-time 2 "http://127.0.0.1:$PORT/api/health" >/dev/null 2>&1; then

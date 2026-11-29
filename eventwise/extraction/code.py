@@ -17,7 +17,8 @@ MONO_FONT = re.compile(
 )
 CODE_STYLE = re.compile(r"code|source|preformatted|listing|console|terminal|program|verbatim|macro text",
                         re.IGNORECASE)
-_CODE_CHARS = re.compile(r"[;{}()\[\]=<>]|^\s*(#|//|\$ |>>> )")
+_CODE_CHARS = re.compile(r"[;{}()\[\]=<>]|^\s*(#|//|\$ |>>> )|"
+                         r"^\s*(import \w|from [\w.]+ import |package [\w.]+|using [\w.]+|return\b|pass$|break$)")
 
 _LANGUAGE_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("python", re.compile(r"^\s*(def |class \w+(\(.*\))?:|import \w|from \w[\w.]* import |elif |print\()|self\.|>>> ",

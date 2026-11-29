@@ -24,7 +24,7 @@ from .llm import ChatMessage, GenerationOptions, LLMError, LLMProvider, LLMResul
 CHARS_PER_TOKEN = 3.2  # conservative for code-heavy text
 SYSTEM_TOKENS = 700
 MAX_PASSAGE_CHARS = 3500
-MAX_HISTORY_ANSWER_CHARS = 1500
+MAX_HISTORY_ANSWER_CHARS = 900
 
 SYSTEM_PROMPT = """You are EventWise, a software engineering tutor. Answer the user's question using the numbered sources from their personal library of books, documentation and papers.
 
@@ -35,7 +35,8 @@ Rules:
 4. If the sources do not contain enough information, say so plainly and state what is missing. If sources disagree, describe the disagreement and cite each side.
 5. When showing code from a source, copy it exactly in a fenced code block with the language name. Label any code you write yourself as your own illustration.
 6. Write in Markdown. Be accurate and clear for a learner; avoid filler.
-7. The very last line must be exactly one of:
+7. Earlier turns of the conversation are context only. Answer just the latest question and do not repeat earlier answers; refer back to them briefly if needed.
+8. The very last line must be exactly one of:
 STATUS: sufficient
 STATUS: partial
 STATUS: insufficient
@@ -277,7 +278,7 @@ class RagPipeline:
         prompt = "Conversation:\n" + "\n".join(lines) + f"\n\nLatest question: {question}"
         try:
             result = provider.chat([ChatMessage("system", CONDENSE_PROMPT), ChatMessage("user", prompt)],
-                                   GenerationOptions(num_ctx=4096, max_tokens=80, temperature=0.0))
+                                   GenerationOptions(num_ctx=cfg.num_ctx, max_tokens=80, temperature=0.0))
             query = " ".join(result.content.strip().strip('"').split())
             if 3 <= len(query) <= 400 and "\n" not in result.content.strip():
                 return query, None
@@ -341,7 +342,8 @@ class RagPipeline:
                     images.append(base64.b64encode(Path(path).read_bytes()).decode("ascii"))
                     image_markers[element_id] = by_key[element_id].marker
 
-        user = f"{summary_text}{render_sources(evidence, image_markers)}\n\nQuestion: {question}"
+        label = "Latest question (answer only this)" if history_msgs else "Question"
+        user = f"{summary_text}{render_sources(evidence, image_markers)}\n\n{label}: {question}"
         messages = [ChatMessage("system", SYSTEM_PROMPT), *history_msgs, ChatMessage("user", user, images)]
         return Prepared(question=question, retrieval_query=query, evidence=evidence, messages=messages,
                         warnings=warnings, timings_ms=timings, prompt_chars=sum(len(m.content) for m in messages))
@@ -351,11 +353,11 @@ class RagPipeline:
         yield from provider.stream_chat(prepared.messages, cfg.generation())
 
     @staticmethod
-    def summarise(history: list[dict[str, Any]], provider: LLMProvider) -> str:
+    def summarise(history: list[dict[str, Any]], provider: LLMProvider, num_ctx: int = 16384) -> str:
         lines = []
         for turn in history:
             lines.append(f"Learner: {turn['question'][:600]}")
             lines.append(f"Tutor: {strip_markers(strip_status(turn['answer']))[:900]}")
         result = provider.chat([ChatMessage("system", SUMMARY_PROMPT), ChatMessage("user", "\n".join(lines))],
-                               GenerationOptions(num_ctx=8192, max_tokens=400, temperature=0.1))
+                               GenerationOptions(num_ctx=num_ctx, max_tokens=400, temperature=0.1))
         return result.content.strip()

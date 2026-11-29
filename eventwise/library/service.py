@@ -27,7 +27,7 @@ from .storage import DocumentStore, UploadRejected
 
 log = logging.getLogger(__name__)
 
-EXTRACTOR_VERSION = "extract-v2"  # bump when extraction output changes; older versions show "reprocess available"
+EXTRACTOR_VERSION = "extract-v3"  # bump when extraction output changes; older versions show "reprocess available"
 
 
 @dataclass

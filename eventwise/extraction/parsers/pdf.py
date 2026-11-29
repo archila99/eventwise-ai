@@ -447,9 +447,15 @@ def _build_page(page: pymupdf.Page, layout: _Page, repeated: set[str], doc: Extr
                 prev.bbox = _union([prev.bbox, block.bbox])
                 prev.raw_text = _code_text(prev.lines)
                 continue
+            lines, bbox, block_no = list(block.lines), block.bbox, block.block_no
+            if (prev is not None and prev.kind == "text" and prev.lines and all(l.mono for l in prev.lines)
+                    and prev.element_id == f"{short}:p{pno}:x{text_n}" and _continues_code(prev, block)):
+                items.pop()  # a short monospace block just above the listing (e.g. its import line)
+                text_n -= 1
+                lines, bbox, block_no = prev.lines + lines, _union([prev.bbox, bbox]), prev.block_no
             code_n += 1
-            items.append(_Item(kind="code", element_id=f"{short}:p{pno}:c{code_n}", bbox=block.bbox,
-                               raw_text=_code_text(block.lines), lines=list(block.lines), block_no=block.block_no))
+            items.append(_Item(kind="code", element_id=f"{short}:p{pno}:c{code_n}", bbox=bbox,
+                               raw_text=_code_text(lines), lines=lines, block_no=block_no))
             continue
         text_n += 1
         items.append(_Item(kind="text", element_id=f"{short}:p{pno}:x{text_n}", bbox=block.bbox,

@@ -171,7 +171,7 @@ class ChatService:
 
         def run() -> None:
             try:
-                summary = self.pipeline.summarise(older, self.provider(cfg.llm_model))
+                summary = self.pipeline.summarise(older, self.provider(cfg.llm_model), cfg.num_ctx)
                 if summary:
                     self.conversations.set_summary(conversation_id, summary, older[-1]["question_id"])
             except Exception:
