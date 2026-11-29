@@ -31,7 +31,8 @@ extraction          headings, text, tables, figure crops
 indexing            search units and MiniLM embeddings
         │
         ▼
-.cache/index        BM25 statistics and dense vectors
+PostgreSQL         documents, chunks and embeddings (authoritative)
+.cache/models      MiniLM weights only
         │
         ▼
 retrieval           hybrid ranking, top 10 by default
@@ -45,7 +46,7 @@ browser or CLI      answer plus the citations that survived
 
 Folder names under `data/` are only for organisation. Every PDF and DOCX file, including files in nested folders, belongs to the same index.
 
-The web process loads the index and MiniLM once. An upload is saved under `data/`, then a background thread rebuilds the index in `.cache/index-staging`. The live index is replaced only after the new index loads and still contains the documents that were already indexed. The in-memory retriever is swapped after that publish. A failed rebuild leaves the previous index in place.
+The running application stores documents, chunks and embeddings in PostgreSQL and loads MiniLM from `.cache/models/`. It does not read or write `.cache/index` or `.cache/extracted`. Those directories were the pre-PostgreSQL corpus (removed from this checkout). `python -m eventwise.indexing` can still build a file index in a directory you choose; that path is the legacy indexer and the eval harness, not the library the web app searches. `python -m eventwise.admin import-legacy` copies a saved file index into PostgreSQL when you still have one.
 
 Indexing and retrieval do not call OpenAI. The model sees the retrieved excerpts and, when a figure needs to be read, at most two images.
 
@@ -114,7 +115,7 @@ OPENAI_API_KEY=your_api_key_here
 
 `.env` is gitignored. Do not commit it. A key already set in the environment is left unchanged. The application reads `.env` from the project root when the process starts, so restart the server after changing the key. Indexing, retrieval, and the offline tests do not need the key.
 
-Create a directory for the original files and build the first index. This extracts new documents, downloads MiniLM into `.cache/models/` if it is not already there, and writes `.cache/index/`.
+Download MiniLM once into `.cache/models/` with `scripts/setup.sh`. The web application loads that cache and does not download the model. Do not recreate `.cache/index` for the running app; the library is in PostgreSQL.
 
 ```bash
 mkdir -p data
@@ -154,7 +155,7 @@ Options:
 
 The ask command sends document text, and sometimes figure images, to OpenAI. It makes one request and does not retry.
 
-Other local commands:
+These commands belong to the old file index. They write `.cache/extracted` or `.cache/index` only when you run them. The web app does not.
 
 ```bash
 .venv/bin/python -m eventwise.extraction data/ --out .cache/extracted
@@ -194,7 +195,7 @@ Offline tests, from the project root:
 .venv/bin/python -m pytest -q
 ```
 
-These tests use temporary directories and a fake model client. They do not call OpenAI, and they do not read `data/` or `.cache/`. They cover extraction, indexing, retrieval, prompt construction, citation checks, abstention, image selection, the API, and uploads. A local run on 25 October 2026 passed 193 tests. That count is a unit and integration result. It is not a measure of answer accuracy.
+These tests use temporary directories and a fake model client. They do not call OpenAI. One test loads MiniLM from `.cache/models/` when that cache is present. The old corpus lookup skips when `.cache/index/manifest.json` is absent. A local run on 25 October 2026 passed 193 tests. That count is a unit and integration result. It is not a measure of answer accuracy.
 
 Two separate local benchmarks were run against the competition corpus. The corpus, the ground-truth files (`eval/qa_gold.json` and `eval/retrieval_gold.json`), and the reports under `eval/results/` are gitignored because the reports quote document text. A fresh clone does not contain them, so these numbers cannot be reproduced from the repository alone.
 
@@ -226,7 +227,7 @@ To rerun retrieval scoring on a machine that already has the private gold file a
 - DOCX citations use paragraph, block, table, row, and column locations. Those files have no page numbers.
 - Welsh text is retrieved mainly through BM25. The embedding model is multilingual only to the extent MiniLM supports it.
 - The answer is one model call. There is no chat history and no checker for contradictions across documents.
-- One ingestion job runs at a time. A failed job can leave unused files in `.cache/extracted`. The live index is kept.
+- One processing job runs at a time. Live extraction is stored under `var/extracted/`, not `.cache/extracted`.
 - A `.docx` file is recognised by its suffix and a ZIP signature. A renamed ZIP can pass that check and then fail in the parser.
 
 ## Future improvements

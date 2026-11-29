@@ -25,11 +25,15 @@ The after answer still muddles a numeric example and does not spell out MVCC rea
 
 ## Tests
 
-194 passed, 25 skipped, 0 failed, 15.88 s. The 25 skips are pre-existing missing data files.
+193 passed, 26 skipped, 0 failed, 15.49 s after the cache cleanup. One new skip is the old corpus lookup. The other 25 skips are pre-existing missing data files. A live question after the deletion ("What problem does a lost update describe?", document 77) returned two citations in 11.9 s. `.cache/` was still only `models/` afterwards.
 
 ## Data
 
 Document 77 was not deleted or reprocessed. The three evaluation conversations remain. `var/eventwise.db` was not touched. Nothing was pushed except this branch's source and docs.
+
+## Cache cleanup
+
+Removed 143 MB of pre-PostgreSQL data: `.cache/index` (17 MB, 75 competition documents, 2026-10-25), `.cache/index-previous` (16 MB), `.cache/extracted` (107 MB), plus scratch scripts, a smoke directory, `synthetic.pdf` and three verify PNGs. Kept `.cache/models` (87 MB). The web app loads embeddings from PostgreSQL and MiniLM from that model cache. `IngestionService` is not in the current tree. `IndexStore` remains for tests, `import-legacy`, and `eval/retrieval_eval.py`; those write only to a directory you pass, or to `.cache/index` if that CLI is invoked.
 
 ## Still open
 
