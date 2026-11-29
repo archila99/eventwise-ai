@@ -115,6 +115,9 @@ class SettingsBody(Strict):
     bm25_weight: float | None = None
     dense_weight: float | None = None
     history_turns: int | None = None
+    context_token_budget: int | None = None
+    summary_batch_turns: int | None = None
+    memory_hits: int | None = None
     condense_followups: bool | None = None
     use_vision: bool | None = None
 

@@ -580,6 +580,33 @@ class ConversationRepository:
             conn.execute("UPDATE conversations SET summary = ?, summary_message_id = ? WHERE id = ?",
                          (summary, upto_message_id, conversation_id))
 
+    def upsert_message_embedding(self, message_id: int, conversation_id: int, model: str,
+                                 vector: np.ndarray, search_text: str) -> None:
+        values = np.asarray(vector, dtype=np.float32).reshape(-1)
+        dim = int(values.size)
+        with self.db.transaction() as conn:
+            conn.execute(
+                "INSERT INTO message_embeddings (message_id, conversation_id, model, dim, embedding, search_text) "
+                "VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (message_id) DO UPDATE SET "
+                "conversation_id = EXCLUDED.conversation_id, model = EXCLUDED.model, dim = EXCLUDED.dim, "
+                "embedding = EXCLUDED.embedding, search_text = EXCLUDED.search_text",
+                (message_id, conversation_id, model, dim, _pad(values), search_text))
+
+    def message_vectors(self, conversation_id: int, message_ids: list[int]) -> dict[int, tuple[np.ndarray, str]]:
+        """Vectors for these messages in this conversation only."""
+        if not message_ids:
+            return {}
+        marks = ",".join("?" * len(message_ids))
+        with self.db.read() as conn:
+            rows = conn.execute(
+                f"SELECT message_id, model, dim, embedding FROM message_embeddings "
+                f"WHERE conversation_id = ? AND message_id IN ({marks})",
+                (conversation_id, *message_ids)).fetchall()
+        found: dict[int, tuple[np.ndarray, str]] = {}
+        for row in rows:
+            found[int(row["message_id"])] = (_trim(row["embedding"], int(row["dim"])), str(row["model"]))
+        return found
+
 
 # ======================================================================= learning
 class LearningRepository:

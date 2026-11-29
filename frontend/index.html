@@ -159,9 +159,11 @@
       <label>Keyword (BM25) weight <input name="bm25_weight" type="number" step="0.1"></label>
       <label>Semantic (vector) weight <input name="dense_weight" type="number" step="0.1"></label>
       <h2>Conversation</h2>
-      <label>Previous turns sent with a follow-up <input name="history_turns" type="number"></label>
+      <label>Recent exchanges kept in full <input name="history_turns" type="number"></label>
+      <label>Conversation context budget (tokens) <input name="context_token_budget" type="number" step="100"></label>
+      <label>Turns added to the summary at a time <input name="summary_batch_turns" type="number"></label>
       <label class="check"><input name="condense_followups" type="checkbox"> Rewrite follow-up questions before searching</label>
-      <p class="muted">Figure images stay on this computer and are not sent to OpenAI. Reasoning models ignore the temperature setting.</p>
+      <p class="muted">Five exchanges are about ten messages. Older messages stay stored and are searched when a later question needs them. Figure images stay on this computer and are not sent to OpenAI. Reasoning models ignore the temperature setting.</p>
       <div class="row"><button type="submit">Save settings</button><span id="settings-msg" class="status" role="status"></span></div>
     </form>
   </section>

@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import base64
+import logging
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,11 +21,14 @@ from .answer import figure_image_candidates, table_bodies
 from .config import RetrievalConfig
 from .library.search import LibraryIndex, SearchFilters
 from .llm import ChatMessage, GenerationOptions, LLMError, LLMProvider, LLMResult, SpendingLimit
+from .memory import (build_memory, fallback_query, memory_prefix, rewrite_prompt, should_rewrite,
+                     summary_input, tutor_excerpt, user_turn_text)
+
+log = logging.getLogger(__name__)
 
 CHARS_PER_TOKEN = 3.2  # conservative for code-heavy text
 SYSTEM_TOKENS = 900
 MAX_PASSAGE_CHARS = 3500
-MAX_HISTORY_ANSWER_CHARS = 900
 
 SYSTEM_PROMPT = """You are EventWise, a software engineering tutor. Answer the user's question using the numbered sources from their personal library of books, documentation and papers.
 
@@ -40,7 +44,7 @@ Rules:
 9. A row lock blocks conflicting locks and updates. It does not by itself stop another transaction from reading the row with an ordinary SELECT. Do not claim that it does unless a source says so.
 10. Lost updates, dirty reads, non-repeatable reads, phantoms and write skew are different anomalies. Do not describe two of them as the same thing.
 11. A lock serialises conflicting writers. It does not enforce a business rule the statements never test. If a counter is changed with no test that the new value is allowed, say that the lock does not supply that test.
-12. Earlier turns of the conversation are context only. Answer just the latest question and do not repeat earlier answers; refer back to them briefly if needed.
+12. Earlier turns, <conversation_summary> and <earlier_turns> are conversation memory, not library sources. Do not attach source markers to them. Previous tutor explanations are not verified facts. Use the memory to resolve references such as "this method", "that variable", "the previous example" and "why did we use this instead?". Answer only the latest question and do not repeat earlier answers.
 13. The very last line must be exactly one of:
 STATUS: sufficient
 STATUS: partial
@@ -49,14 +53,18 @@ Use sufficient when the sources fully answer the question, partial when they ans
 
 CONDENSE_PROMPT = (
     "Rewrite the user's latest question as one standalone search query for a technical document search engine. "
-    "Use the conversation only to resolve references such as 'it', 'that' or 'the returned value'. "
+    "Use the conversation only to resolve references such as 'it', 'that', 'this method' or 'the returned value'. "
+    "A conversation summary and earlier messages are memory, not documents. "
     "Keep technical terms, names and identifiers from the question and from any earlier code or listed terms. "
     "Output only the query."
 )
 
 SUMMARY_PROMPT = (
-    "Summarise this conversation between a learner and a software engineering tutor in at most 8 bullet points. "
-    "Keep the topics, technologies, conclusions and open questions. Output only the bullet points."
+    "Update a conversation memory for a software engineering tutor. "
+    "The previous summary and the new turns are unverified conversation context, not reference books. "
+    "Write at most 8 bullet points. Keep technical concepts, decisions, identifiers, unresolved questions, "
+    "and references to earlier code (the names and what the code does). "
+    "Do not treat earlier tutor explanations as verified facts. Output only the bullet points."
 )
 
 _MARKER_GROUP = re.compile(r"\[((?:\s*S\d+\s*[,;]?)+)\]")
@@ -67,9 +75,6 @@ _GENERAL_KNOWLEDGE = re.compile(r"general knowledge \(not from your sources\)", 
 _DENIAL = re.compile(
     r"\b(?:do not|don't|does not|doesn't|cannot|can't)\b.{0,50}\b(?:explain|discuss|cover|describe|contain|"
     r"address|answer|document)\b|\bnot enough\b|\bno information\b",
-    re.IGNORECASE)
-_ANAPHORA = re.compile(
-    r"\b(?:it|its|that|this|those|these|they|them|above|previous|earlier|returned)\b",
     re.IGNORECASE)
 _NEGATION = re.compile(
     r"\b(?:not|never|no|cannot|can't|dont|don't|doesn't|doesnt|isn't|isnt|won't|wont)\b",
@@ -92,7 +97,10 @@ class RuntimeConfig:
     rrf_k: int = 60
     bm25_weight: float = 1.0
     dense_weight: float = 1.0
-    history_turns: int = 4
+    history_turns: int = 5
+    context_token_budget: int = 2800
+    summary_batch_turns: int = 4
+    memory_hits: int = 3
     condense_followups: bool = True
     use_vision: bool = False
 
@@ -162,15 +170,6 @@ class Final:
 
 def estimate_tokens(text: str) -> int:
     return int(len(text) / CHARS_PER_TOKEN) + 1
-
-
-def _history_user(turn: dict[str, Any]) -> str:
-    text = turn.get("question") or ""
-    code = turn.get("code")
-    if not code:
-        return text
-    lang = turn.get("language") or ""
-    return f"{text}\n\nSubmitted code:\n```{lang}\n{code[:2000]}\n```"
 
 
 def strip_markers(text: str) -> str:
@@ -364,8 +363,7 @@ def prior_context_query(question: str, history: list[dict[str, Any]]) -> str | N
 
     A long question with no reference back to the conversation is searched as itself.
     """
-    words = question.split()
-    if not history or not (_ANAPHORA.search(question) or len(words) <= 12):
+    if not should_rewrite(question, history):
         return None
     terms = [term for term in _prior_terms(history) if term.lower() not in question.lower()]
     if not terms:
@@ -452,23 +450,15 @@ class RagPipeline:
         self.index = index
 
     def condense(self, question: str, history: list[dict[str, Any]], provider: LLMProvider,
-                 cfg: RuntimeConfig) -> tuple[str, str | None]:
+                 cfg: RuntimeConfig, memory: Any | None = None) -> tuple[str, str | None]:
         """Standalone retrieval query for a follow-up. Returns (query, warning)."""
-        if not history:
+        if not history or not should_rewrite(question, history):
             return question, None
-        lines = []
-        for turn in history[-3:]:
-            lines.append(f"User: {turn['question'][:400]}")
-            if turn.get("code"):
-                lines.append("Code:\n" + turn["code"][:500])
-            terms = _prior_terms([turn])
-            if terms:
-                lines.append("Terms: " + ", ".join(terms))
-            lines.append(f"Assistant: {strip_markers(strip_status(turn['answer']))[:400]}")
-        prompt = "Conversation:\n" + "\n".join(lines) + f"\n\nLatest question: {question}"
+        view = memory if memory is not None else build_memory(question, history, None, cfg)
+        prompt = rewrite_prompt(question, view)
         try:
-            # Reasoning tokens count toward max_output_tokens. A short cap can be spent
-            # entirely on reasoning, which comes back as an empty query.
+            # Reasoning tokens count toward max_output_tokens. query_max_tokens leaves room
+            # for that reasoning and for the visible query.
             result = provider.chat([ChatMessage("system", CONDENSE_PROMPT), ChatMessage("user", prompt)],
                                    GenerationOptions(num_ctx=cfg.num_ctx, max_tokens=cfg.query_max_tokens,
                                                      temperature=0.0,
@@ -477,19 +467,28 @@ class RagPipeline:
             query = " ".join(result.content.strip().strip('"').split())
             if 3 <= len(query) <= 400 and "\n" not in result.content.strip():
                 return query, None
+            log.warning("follow-up rewrite unusable", extra={"event": "rewrite_unusable", "chars": len(result.content)})
+            return fallback_query(question, history, view), (
+                "The rewritten query was not usable, so the original question was searched with earlier identifiers.")
         except SpendingLimit:
             raise
         except LLMError as exc:
-            return f"{history[-1]['question']} {question}", f"Follow-up rewriting failed ({exc.user_message})."
-        return f"{history[-1]['question']} {question}", None
+            log.warning("follow-up rewrite failed", extra={"event": "rewrite_failed", "error_type": type(exc).__name__})
+            return fallback_query(question, history, view), f"Follow-up rewriting failed ({exc.user_message})."
+        except Exception:
+            log.warning("follow-up rewrite failed", extra={"event": "rewrite_failed", "error_type": "error"})
+            return fallback_query(question, history, view), (
+                "Follow-up rewriting failed. The original question was searched with earlier identifiers.")
 
     def prepare(self, question: str, history: list[dict[str, Any]], summary: str | None, filters: SearchFilters,
                 cfg: RuntimeConfig, provider: LLMProvider, vision: bool, code: str | None = None,
-                language: str | None = None, analysis: Any | None = None) -> Prepared:
+                language: str | None = None, analysis: Any | None = None, memory: Any | None = None) -> Prepared:
         import time
 
         timings: dict[str, float] = {}
         warnings: list[str] = []
+        view = memory if memory is not None else build_memory(question, history, summary, cfg)
+        warnings.extend(view.warnings)
         t = time.perf_counter()
         query = question
         queries = [question]
@@ -498,23 +497,15 @@ class RagPipeline:
             if analysis.warning:
                 warnings.append(analysis.warning)
             timings["analysis"] = analysis.elapsed_ms
-        elif history and cfg.condense_followups:
-            query, warning = self.condense(question, history, provider, cfg)
+        elif history and cfg.condense_followups and should_rewrite(question, history):
+            query, warning = self.condense(question, history, provider, cfg, view)
             if warning:
                 warnings.append(warning)
             timings["condense"] = round((time.perf_counter() - t) * 1000, 1)
-            queries = [query]
-            if " ".join(question.split()).lower() != " ".join(query.split()).lower():
-                queries.append(question)
-            carried = prior_context_query(question, history)
-            if carried and carried not in queries:
-                queries.append(carried)
-        elif history:
-            query = f"{history[-1]['question']} {question}"
-            queries = [query]
-            carried = prior_context_query(question, history)
-            if carried and carried not in queries:
-                queries.append(carried)
+            queries = _search_queries(question, query, history, view)
+        elif history and should_rewrite(question, history):
+            query = fallback_query(question, history, view)
+            queries = _search_queries(question, query, history, view)
         t = time.perf_counter()
         response = self.index.search_many(queries, filters, cfg.retrieval_config())
         query = response.query
@@ -523,16 +514,10 @@ class RagPipeline:
         retriever = self.index.retriever()
 
         history_msgs: list[ChatMessage] = []
-        recent = history[-cfg.history_turns:] if cfg.history_turns > 0 else []
-        for turn in recent:
-            history_msgs.append(ChatMessage("user", _history_user(turn)))
-            answer = strip_markers(strip_status(turn["answer"]))
-            if len(answer) > MAX_HISTORY_ANSWER_CHARS:
-                answer = answer[:MAX_HISTORY_ANSWER_CHARS] + " …"
-            history_msgs.append(ChatMessage("assistant", answer))
-        summary_text = ""
-        if summary and len(history) > len(recent):
-            summary_text = f"<conversation_summary>\n{summary}\n</conversation_summary>\n\n"
+        for turn in view.recent:
+            history_msgs.append(ChatMessage("user", user_turn_text(turn)))
+            history_msgs.append(ChatMessage("assistant", tutor_excerpt(turn.get("answer") or "")))
+        summary_text = memory_prefix(view, len(history))
 
         fixed = SYSTEM_TOKENS + estimate_tokens(question) + estimate_tokens(code or "") + estimate_tokens(summary_text) + \
             sum(estimate_tokens(m.content) for m in history_msgs)
@@ -576,12 +561,46 @@ class RagPipeline:
         yield from provider.stream_chat(prepared.messages, cfg.generation())
 
     @staticmethod
-    def summarise(history: list[dict[str, Any]], provider: LLMProvider, num_ctx: int = 16384) -> str:
-        lines = []
-        for turn in history:
-            lines.append(f"Learner: {turn['question'][:600]}")
-            lines.append(f"Tutor: {strip_markers(strip_status(turn['answer']))[:900]}")
-        result = provider.chat([ChatMessage("system", SUMMARY_PROMPT), ChatMessage("user", "\n".join(lines))],
-                               GenerationOptions(num_ctx=num_ctx, max_tokens=400, temperature=0.1,
-                                                 reasoning_effort="low", operation="rewriting"))
-        return result.content.strip()
+    def summarise(turns: list[dict[str, Any]], provider: LLMProvider, cfg: RuntimeConfig,
+                  previous: str | None = None) -> str:
+        result = provider.chat(
+            [ChatMessage("system", SUMMARY_PROMPT), ChatMessage("user", summary_input(previous, turns))],
+            GenerationOptions(num_ctx=cfg.num_ctx, max_tokens=cfg.query_max_tokens, temperature=0.1,
+                              reasoning_effort=getattr(cfg, "query_reasoning", "low"), operation="summary"))
+        text = result.content.strip()
+        if len(text) < 3:
+            raise LLMError("empty summary", "The summary was empty.", 502)
+        return text
+
+
+def _search_queries(question: str, rewritten: str, history: list[dict[str, Any]], memory: Any) -> list[str]:
+    """Original question plus the rewrite and identifiers from earlier code. At most four strings."""
+    queries: list[str] = []
+    for item in (rewritten, question):
+        text = " ".join((item or "").split())
+        if text and text not in queries:
+            queries.append(text)
+    carried = prior_context_query(question, history)
+    if carried and carried not in queries:
+        queries.append(carried)
+    if should_rewrite(question, history) and memory is not None and memory.historical:
+        # Only snippets the question already names. A later "that" about another topic
+        # must not pull earlier code into the book search.
+        from .code_analysis import identifiers_from_code
+        named: list[str] = []
+        for turn in memory.historical:
+            if not turn.get("code"):
+                continue
+            found = identifiers_from_code(turn["code"])
+            if not any(name.lower() in question.lower() for name in found):
+                continue
+            for name in found:
+                if name.lower() not in question.lower() and name not in named:
+                    named.append(name)
+                if len(named) >= 6:
+                    break
+        if named:
+            extra = f"{question} {' '.join(named)}"[:400]
+            if extra not in queries:
+                queries.append(extra)
+    return queries[:4]

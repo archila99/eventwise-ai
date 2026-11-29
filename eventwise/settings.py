@@ -64,6 +64,9 @@ class Settings:
     llm_num_ctx: int = 16384
     llm_max_output_tokens: int = 1200
     query_max_tokens: int = 400
+    context_token_budget: int = 2800
+    summary_batch_turns: int = 4
+    memory_hits: int = 3
     query_reasoning: str = "low"
     answer_reasoning: str = "medium"
     llm_temperature: float = 0.2
@@ -149,6 +152,9 @@ class Settings:
             llm_max_output_tokens=int(g("OPENAI_ANSWER_MAX_TOKENS") or g("EVENTWISE_LLM_MAX_TOKENS")
                                       or d.llm_max_output_tokens),
             query_max_tokens=int(g("OPENAI_QUERY_MAX_TOKENS") or d.query_max_tokens),
+            context_token_budget=int(g("EVENTWISE_CONTEXT_TOKEN_BUDGET") or d.context_token_budget),
+            summary_batch_turns=int(g("EVENTWISE_SUMMARY_BATCH_TURNS") or d.summary_batch_turns),
+            memory_hits=int(g("EVENTWISE_MEMORY_HITS") or d.memory_hits),
             query_reasoning=(g("OPENAI_QUERY_REASONING") or d.query_reasoning).strip().lower(),
             answer_reasoning=(g("OPENAI_ANSWER_REASONING") or d.answer_reasoning).strip().lower(),
             llm_temperature=float(g("EVENTWISE_LLM_TEMPERATURE") or d.llm_temperature),

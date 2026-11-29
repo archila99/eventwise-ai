@@ -13,8 +13,9 @@ from typing import Any, Iterator
 from .db.connection import Database, NotFound
 from .db.repositories import ConversationRepository, SettingsRepository
 from .library.search import LibraryIndex, SearchFilters
-from .llm import LLMError, LLMProvider, LLMResult, create_provider
+from .llm import LLMError, LLMProvider, LLMResult, SpendingLimit, create_provider
 from .code_analysis import analyse_code
+from .memory import ConversationMemory, fit_summary_batch, should_rewrite, turns_to_summarise
 from .rag import Final, RagPipeline, RuntimeConfig, code_claim_warnings, finalize
 from .settings import Settings
 from .usage import TrackingProvider, UsageBook
@@ -24,9 +25,9 @@ log = logging.getLogger(__name__)
 RUNTIME_LIMITS: dict[str, tuple[Any, Any]] = {
     "temperature": (0.0, 2.0), "num_ctx": (2048, 131072), "max_tokens": (64, 8192), "top_k": (1, 30),
     "candidate_k": (10, 500), "rrf_k": (1, 200), "bm25_weight": (0.0, 5.0), "dense_weight": (0.0, 5.0),
-    "history_turns": (0, 12),
+    "history_turns": (0, 30), "context_token_budget": (400, 12000),
+    "summary_batch_turns": (1, 20),     "memory_hits": (1, 8),
 }
-SUMMARISE_AFTER_TURNS = 6
 
 
 def normalise_question(text: str) -> str:
@@ -55,6 +56,7 @@ class ChatService:
         self.conversations = ConversationRepository(db)
         self.settings_repo = SettingsRepository(db)
         self.pipeline = RagPipeline(index)
+        self.memory = ConversationMemory(self.conversations, getattr(index, "embedder", None))
         self.usage = UsageBook(db, settings)
         self._provider_factory = provider_factory
         self._providers: dict[str, LLMProvider] = {}
@@ -67,6 +69,9 @@ class ChatService:
                              temperature=self.settings.llm_temperature, num_ctx=self.settings.llm_num_ctx,
                              max_tokens=self.settings.llm_max_output_tokens,
                              query_max_tokens=self.settings.query_max_tokens,
+                             context_token_budget=self.settings.context_token_budget,
+                             summary_batch_turns=self.settings.summary_batch_turns,
+                             memory_hits=self.settings.memory_hits,
                              query_reasoning=self.settings.query_reasoning,
                              answer_reasoning=self.settings.answer_reasoning)
         known = {f.name for f in fields(RuntimeConfig)}
@@ -158,14 +163,45 @@ class ChatService:
                 analyst = self._tracked(cfg.query_model, "analysis", conversation_id, question_id, costs)
                 analysis = analyse_code(question, code, language, history, analyst, cfg)
                 analysis.elapsed_ms = round((time.perf_counter() - begun) * 1000, 1)
+            summary = conv.get("summary")
+            summary_ran = False
+            summary_failed = False
+            summary_ms = None
+            pending = fit_summary_batch(
+                turns_to_summarise(history, conv.get("summary_message_id"), cfg), cfg)
+            if pending:
+                yield {"type": "stage", "stage": "summarising earlier turns"}
+                try:
+                    begun = time.perf_counter()
+                    summariser = self._tracked(cfg.query_model, "summary", conversation_id, question_id, costs)
+                    summary = self.pipeline.summarise(pending, summariser, cfg, previous=summary)
+                    self.conversations.set_summary(conversation_id, summary, int(pending[-1]["question_id"]))
+                    summary_ran = True
+                    summary_ms = round((time.perf_counter() - begun) * 1000, 1)
+                except SpendingLimit:
+                    raise
+                except Exception:
+                    summary_failed = True
+                    summary = conv.get("summary")
+                    log.warning("conversation summary failed", extra={"event": "summary_failed"})
+            remembered = time.perf_counter()
+            memory = self.memory.select(conversation_id, question, history, summary, cfg)
+            memory_ms = round((time.perf_counter() - remembered) * 1000, 1)
             yield {"type": "stage", "stage": "retrieving" if not history or code else "understanding follow-up"}
-            # Luna rewrites only a text follow-up. A question that already has code was analysed above.
-            if history and not code and cfg.condense_followups:
+            # Luna rewrites a text follow-up that refers to earlier turns. A question with code was analysed above.
+            # A long standalone question is searched as written.
+            if history and not code and cfg.condense_followups and should_rewrite(question, history):
                 search_provider = self._tracked(cfg.query_model, "rewriting", conversation_id, question_id, costs)
             else:
                 search_provider = answer_model
-            prepared = self.pipeline.prepare(question, history, conv.get("summary"), filters, cfg, search_provider,
-                                            vision, code, language, analysis)
+            prepared = self.pipeline.prepare(question, history, summary, filters, cfg, search_provider,
+                                            vision, code, language, analysis, memory)
+            prepared.timings_ms["memory"] = memory_ms
+            if summary_ms is not None:
+                prepared.timings_ms["summary"] = summary_ms
+            if summary_failed:
+                prepared.warnings.append(
+                    "The conversation summary could not be updated. Earlier messages are still stored.")
             yield {"type": "sources", "retrieval_query": prepared.retrieval_query,
                    "sources": [e.preview() for e in prepared.evidence]}
             yield {"type": "stage", "stage": "generating"}
@@ -186,8 +222,12 @@ class ChatService:
                                                          for item in final.warnings):
                 final.sufficiency = "partial"
             request_id = uuid.uuid4().hex[:12]
-            llm_calls = 1 + (1 if analysis is not None else 0) + (1 if "condense" in prepared.timings_ms else 0)
+            llm_calls = (1 + (1 if analysis is not None else 0) + (1 if "condense" in prepared.timings_ms else 0)
+                         + (1 if summary_ran else 0))
             metadata = {"request_id": request_id, "warnings": prepared.warnings + final.warnings,
+                        "memory": {"recent_turns": len(memory.recent), "historical_turns": len(memory.historical),
+                                   "summary": bool(summary), "context_tokens": memory.tokens,
+                                   "rewrote": "condense" in prepared.timings_ms},
                         "filters": filters.to_dict(), "llm_calls": llm_calls,
                         "code_analysis": analysis.to_dict() if analysis is not None else None,
                         "timings_ms": {**prepared.timings_ms, **result.timings_ms,
@@ -211,8 +251,14 @@ class ChatService:
             log.info("answer_saved", extra={"event": "answer_saved", "request_id": request_id,
                                             "conversation_id": conversation_id, "message_id": message_id,
                                             "sufficiency": final.sufficiency, "citations": len(final.citations)})
+            self.memory.remember(conversation_id, question_id)
+            log.info("conversation_memory", extra={"event": "conversation_memory",
+                                                   "conversation_id": conversation_id,
+                                                   "recent_turns": len(memory.recent),
+                                                   "historical_turns": len(memory.historical),
+                                                   "context_tokens": memory.tokens,
+                                                   "summary": bool(summary)})
             yield {"type": "done", "message": self._message(conversation_id, message_id)}
-            self._maybe_summarise(conversation_id, costs)
         except LLMError as exc:
             log.warning("answer_failed", extra={"event": "answer_failed", "error": str(exc)})
             message_id = self.conversations.add_assistant_message(
@@ -241,26 +287,3 @@ class ChatService:
                  costs: list[float]) -> TrackingProvider:
         return TrackingProvider(self.provider(model), self.usage, operation, conversation_id, message_id, costs)
 
-    def _maybe_summarise(self, conversation_id: int, costs: list[float] | None = None) -> None:
-        cfg = self.runtime()
-        history = self.conversations.history(conversation_id)
-        if len(history) < SUMMARISE_AFTER_TURNS:
-            return
-        older = history[:-cfg.history_turns] if cfg.history_turns else history
-        if not older:
-            return
-        conv = self.conversations.get(conversation_id)
-        if (conv.get("summary_message_id") or 0) >= older[-1]["question_id"]:
-            return
-
-        def run() -> None:
-            try:
-                summary = self.pipeline.summarise(
-                    older, self._tracked(cfg.query_model, "rewriting", conversation_id, None, costs or []),
-                    cfg.num_ctx)
-                if summary:
-                    self.conversations.set_summary(conversation_id, summary, older[-1]["question_id"])
-            except Exception:
-                log.exception("conversation summary failed")
-
-        threading.Thread(target=run, name="eventwise-summary", daemon=True).start()

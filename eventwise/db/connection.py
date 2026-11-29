@@ -28,7 +28,7 @@ _ID_TABLES = frozenset({
     "api_usage",
 })
 _DATA_TABLES = (
-    "api_usage", "citations", "saved_answers", "bookmarks", "notes", "messages", "conversations",
+    "api_usage", "citations", "saved_answers", "bookmarks", "notes", "message_embeddings", "messages", "conversations",
     "embeddings", "chunks", "elements", "sections", "pages", "document_tags", "tags",
     "app_settings", "documents", "document_versions", "library_state",
 )
