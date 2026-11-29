@@ -20,16 +20,16 @@ Context: `docs/audit/` (read-only audit, 00–19). Backlog order: `docs/audit/18
 | 1 | Settings, offline guard, Ollama provider, code-aware extraction, tokenizer for code terms | Done, tested |
 | 2 | SQLite schema + migrations + repositories; content-addressed storage; library service (upload, SHA-256 duplicates, background processing in a subprocess, restart recovery, reprocess, delete); persistent hybrid index | Done, tested |
 | 3 | RAG pipeline (evidence markers, context budget, untrusted-source prompt, citation validation, sufficiency) and conversation service (follow-ups, regeneration, summaries, error persistence) | Done, tested with a fake provider; real model verified separately |
-| 4 | FastAPI rewrite + security middleware | Next |
-| 5 | Frontend (chat / library / learning / settings) | Pending |
-| 6 | Admin CLI (migrate, backup, legacy import), scripts | Pending |
-| 7 | Legacy import, real end-to-end run, benchmarks, docs | Pending |
+| 4 | FastAPI rewrite + security middleware (Host/Origin checks, custom header on unsafe methods, size limits, CSP) | Done, tested |
+| 5 | Frontend (chat / library / learning / settings, safe Markdown, highlight.js vendored, source viewer) | Written; browser verification pending |
+| 6 | Admin CLI (migrate, status, backup, verify, import, import-legacy, reprocess) and scripts (setup/start/stop/health/backup) | Done, tested |
+| 7 | Legacy import (done: 75 docs, 6,538 chunks, verified, backup in var/backups), real end-to-end run, benchmarks, docs | In progress |
 
 ## Verified facts (this machine)
 
 - Ollama 0.35.1 at `127.0.0.1:11434`; `qwen3.5:9b-q4_K_M` pulled (capabilities: completion, thinking, tools, vision); `llama3:latest` also installed.
 - Real inference through `eventwise.llm.OllamaProvider`: 23 prompt tokens, 37 output tokens, 3.6 s total including 2.3 s model load (one run, not a benchmark).
-- Test suite: 241 passed (`.venv/bin/python -m pytest -q`).
+- Test suite: 230 passed after replacing the old ingestion/API tests (previously 241 including them) (`.venv/bin/python -m pytest -q`).
 
 ## Resume instructions
 

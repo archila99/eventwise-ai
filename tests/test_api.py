@@ -1,205 +1,194 @@
-"""API tests with a fake index and a mocked answer call. No OpenAI requests."""
+"""HTTP API: security guards, validation, library, chat streaming, learning items and restart."""
 
-from types import SimpleNamespace
+import json
+import time
 
 import pytest
 from fastapi.testclient import TestClient
 
-from eventwise.answer import Citation, GroundedAnswer
 from eventwise.api.app import create_app
-from eventwise.indexing.index import IndexUnavailable
+from tests.platform_helpers import FakeEmbedder, FakeProvider, make_settings
+from tests.test_code_extraction import make_code_docx, make_code_pdf
+
+H = {"X-EventWise-Request": "1"}
+BASE = "http://127.0.0.1:8000"
 
 
-class Unit:
-    def __init__(self, **kwargs):
-        self.doc_name = kwargs.get("doc_name", "alpha.pdf")
-        self.page = kwargs.get("page", 3)
-        self.page_label = kwargs.get("page_label", "3")
-        self.section_path = kwargs.get("section_path", ["4. Safety and welfare"])
-        self.label = kwargs.get("label", "Table 1")
-        self.kind = kwargs.get("kind", "table")
-
-
-def retriever():
-    return SimpleNamespace(
-        index=SimpleNamespace(documents={
-            "a": {"doc_name": "beta.docx"},
-            "b": {"doc_name": "alpha.pdf"},
-            "c": {"doc_name": "alpha.pdf"},
-        }),
-        primary={"e1": 0},
-        units=[Unit()],
-    )
-
-
-def answer(query="What was the security spend?", citations=None, sufficient=True):
-    return GroundedAnswer(
-        query=query,
-        answer="The security spend was £176,400.",
-        sufficient=sufficient,
-        citations=citations if citations is not None else [
-            Citation(element_id="e1", citation="alpha.pdf — p. 3 — § 4. Safety and welfare — Table 1", kind="table"),
-        ],
-    )
+def _client(settings, provider, embedder=None):
+    app = create_app(settings, embedder=embedder or FakeEmbedder(), provider_factory=lambda s, m: provider,
+                     isolate_extraction=False)
+    return TestClient(app, base_url=BASE)
 
 
 @pytest.fixture
-def calls(monkeypatch):
-    seen = []
-
-    def fake_answer(used_retriever, query, client, **kwargs):
-        seen.append({"query": query, "client": client, "kwargs": kwargs, "retriever": used_retriever})
-        return answer(query)
-
-    monkeypatch.setattr("eventwise.api.app.answer_question", fake_answer)
-    return seen
+def env(tmp_path):
+    return make_settings(tmp_path), FakeProvider()
 
 
-@pytest.fixture
-def client(calls, monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-a-real-key")
-    app = create_app(loader=lambda: (retriever(), object()))
-    with TestClient(app) as test_client:
-        yield test_client
+def _wait_ready(client, document_id, timeout=60):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        doc = client.get(f"/api/documents/{document_id}").json()
+        status = doc["versions"][0]["status"]
+        if status in ("ready", "failed"):
+            return doc
+        time.sleep(0.05)
+    raise AssertionError("processing timed out")
 
 
-def test_lists_unique_document_names(client):
-    response = client.get("/api/documents")
-    assert response.status_code == 200
-    assert response.json() == {"documents": [
-        {"id": "b", "name": "alpha.pdf", "path": ""},
-        {"id": "c", "name": "alpha.pdf", "path": ""},
-        {"id": "a", "name": "beta.docx", "path": ""},
-    ]}
+def _upload(client, path, name=None, mime="application/pdf"):
+    return client.post("/api/documents", headers=H, files=[("files", (name or path.name, path.read_bytes(), mime))])
 
 
-def test_answers_across_all_documents(client, calls):
-    response = client.post("/api/ask", json={"question": "  What was the security spend?  "})
-    assert response.status_code == 200
-    body = response.json()
-    assert body["answer"] == "The security spend was £176,400."
-    assert body["sufficient"] is True
-    assert body["citations"] == [{
-        "element_id": "e1",
-        "citation": "alpha.pdf — p. 3 — § 4. Safety and welfare — Table 1",
-        "kind": "table",
-        "document": "alpha.pdf",
-        "page": 3,
-        "page_label": "3",
-        "section": "4. Safety and welfare",
-        "label": "Table 1",
-    }]
-    assert calls[0]["query"] == "What was the security spend?"
-    assert calls[0]["kwargs"]["documents"] is None
-    assert calls[0]["kwargs"].get("top_k") is None
-    assert calls[0]["kwargs"].get("model") is None
+def _events(response):
+    return [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: ")]
 
 
-def test_filters_by_document_name(client, calls):
-    response = client.post("/api/ask", json={"question": "Who played Friday?", "document": "beta.docx"})
-    assert response.status_code == 200
-    assert calls[0]["kwargs"]["documents"] == ["a"]
-    assert calls[0]["client"] is not None
+def test_security_guards(env):
+    settings, provider = env
+    with _client(settings, provider) as c:
+        assert c.post("/api/conversations", json={}).status_code == 403  # no custom header
+        assert c.post("/api/conversations", json={}, headers={**H, "Origin": "https://evil.example"}).status_code == 403
+        assert c.post("/api/conversations", json={}, headers={**H, "Origin": BASE}).status_code == 201
+        assert c.get("/api/health", headers={"Host": "evil.example"}).status_code == 421
+        big = c.post("/api/conversations", content=b"{}", headers={**H, "Content-Type": "application/json",
+                                                                    "Content-Length": str(5 * 1024 * 1024)})
+        assert big.status_code == 413
+        r = c.get("/")
+        assert r.status_code == 200 and "default-src 'self'" in r.headers["content-security-policy"]
+        assert r.headers["x-content-type-options"] == "nosniff"
+        assert c.get("/api/versions/1/images/..%2F..%2Fsecret.png").status_code in (400, 404)
+        assert c.get("/docs").status_code == 404
 
 
-def test_duplicate_document_names_must_be_chosen_exactly(client, calls):
-    response = client.post("/api/ask", json={"question": "Who played Friday?", "document": "alpha.pdf"})
-    assert response.status_code == 409
-    chosen = client.post("/api/ask", json={"question": "Who played Friday?", "document": "b"})
-    assert chosen.status_code == 200
-    assert calls[0]["kwargs"]["documents"] == ["b"]
+def test_validation_errors(env):
+    settings, provider = env
+    with _client(settings, provider) as c:
+        cid = c.post("/api/conversations", json={}, headers=H).json()["id"]
+        assert c.post(f"/api/conversations/{cid}/messages", json={"question": ""}, headers=H).status_code == 422
+        assert c.post(f"/api/conversations/{cid}/messages", json={"question": "x" * 5000}, headers=H).status_code == 422
+        assert c.post(f"/api/conversations/{cid}/messages", json={"question": "q", "extra": 1},
+                      headers=H).status_code == 422
+        assert c.post("/api/conversations/9999/messages", json={"question": "q"}, headers=H).status_code == 404
+        assert c.patch("/api/documents/1", json={"published_year": 1}, headers=H).status_code == 422
+        assert c.put("/api/settings", json={"top_k": 0}, headers=H).status_code == 400
+        assert c.get("/api/documents/123").status_code == 404
+        bad = c.post("/api/documents", headers=H, files=[("files", ("a.exe", b"MZ", "application/octet-stream"))])
+        assert bad.status_code == 202 and bad.json()["results"][0]["status"] == "rejected"
 
 
-def test_rejects_an_empty_question(client, calls):
-    for question in ("", "   "):
-        response = client.post("/api/ask", json={"question": question})
-        assert response.status_code == 400
-        assert response.json()["detail"] == "Enter a question."
-    assert calls == []
+def test_full_flow_upload_ask_follow_up_restart(env, tmp_path):
+    settings, provider = env
+    pdf = make_code_pdf(tmp_path / "recursion.pdf")
+    embedder = FakeEmbedder()
+    with _client(settings, provider, embedder) as c:
+        up = _upload(c, pdf)
+        assert up.status_code == 202
+        result = up.json()["results"][0]
+        assert result["status"] == "queued"
+        doc = _wait_ready(c, result["document_id"])
+        assert doc["versions"][0]["status"] == "ready"
+        version_id = doc["versions"][0]["id"]
+
+        # duplicate
+        dup = _upload(c, pdf, "copy.pdf").json()["results"][0]
+        assert dup["status"] == "duplicate" and dup["document_id"] == result["document_id"]
+
+        # library search, metadata and tags
+        hits = c.get("/api/search", params={"q": "fib recursion", "kind": "code"}).json()["results"]
+        assert hits and hits[0]["kind"] == "code" and "def fib" in hits[0]["content"]
+        patched = c.patch(f"/api/documents/{result['document_id']}", headers=H, json={
+            "title": "Recursion Notes", "edition": "2nd", "tags": [{"kind": "language", "name": "Python"}]}).json()
+        assert patched["title"] == "Recursion Notes" and patched["tags"][0]["name"] == "Python"
+        assert c.get("/api/documents", params={"q": "recursion"}).json()["documents"]
+
+        # original file and reader
+        f = c.get(f"/api/versions/{version_id}/file")
+        assert f.status_code == 200 and f.content == pdf.read_bytes()
+        assert f.headers["content-type"] == "application/pdf" and "inline" in f.headers["content-disposition"]
+        page = c.get(f"/api/versions/{version_id}/elements", params={"page": 1}).json()
+        assert any(e["kind"] == "code" for e in page["elements"])
+
+        # ask (streamed)
+        cid = c.post("/api/conversations", json={}, headers=H).json()["id"]
+        r = c.post(f"/api/conversations/{cid}/messages", json={"question": "How does fib work?"}, headers=H)
+        assert r.headers["content-type"].startswith("text/event-stream")
+        events = _events(r)
+        assert events[-1]["type"] == "done"
+        answer = events[-1]["message"]
+        cite = answer["citations"][0]
+        assert cite["document_title"] == "Recursion Notes" and cite["edition"] == "2nd"
+        assert cite["version_id"] == version_id and cite["page"] >= 1
+
+        # follow-up (non-streamed)
+        provider.replies = ["fib exponential time", "It is exponential [S1].\nSTATUS: sufficient"]
+        follow = c.post(f"/api/conversations/{cid}/messages?stream=false",
+                        json={"question": "Why is it slow?"}, headers=H).json()
+        assert follow["type"] == "done" and follow["message"]["retrieval_query"] == "fib exponential time"
+
+        # learning items
+        sid = c.post("/api/saved", json={"message_id": answer["id"]}, headers=H).json()["id"]
+        assert c.get("/api/saved").json()["saved"][0]["id"] == sid
+        bid = c.post("/api/bookmarks", headers=H, json={"document_id": result["document_id"], "title": "fib",
+                                                        "version_id": version_id, "page": 1}).json()["id"]
+        nid = c.post("/api/notes", headers=H, json={"title": "Recursion", "body": "Base case first",
+                                                    "message_id": answer["id"]}).json()["id"]
+        assert c.get("/api/notes", params={"q": "base case"}).json()["notes"][0]["id"] == nid
+        assert c.get("/api/bookmarks").json()["bookmarks"][0]["id"] == bid
+        embed_calls = embedder.calls
+
+    # restart: same storage, new app instance
+    provider2 = FakeProvider(["Still answers [S1].\nSTATUS: sufficient"])
+    embedder2 = FakeEmbedder()
+    with _client(settings, provider2, embedder2) as c:
+        docs = c.get("/api/documents").json()["documents"]
+        assert len(docs) == 1 and docs[0]["status"] == "ready"
+        conv = c.get(f"/api/conversations/{cid}").json()
+        assert len(conv["messages"]) == 4 and conv["messages"][1]["citations"]
+        again = c.post(f"/api/conversations/{cid}/messages?stream=false", json={"question": "Summarise fib"},
+                       headers=H).json()
+        assert again["type"] == "done" and again["message"]["citations"]
+        health = c.get("/api/health").json()
+        assert health["database"]["embeddings"] > 0 and health["database"]["schema_version"] >= 1
+    # no document was re-embedded after restart: only query embeddings (one call per question/warm-up)
+    assert embed_calls >= 1
+    assert embedder2.calls <= 3
 
 
-def test_rejects_a_missing_question(client):
-    response = client.post("/api/ask", json={})
-    assert response.status_code == 422
+def test_regenerate_and_conversation_management(env, tmp_path):
+    settings, provider = env
+    with _client(settings, provider) as c:
+        doc = _upload(c, make_code_docx(tmp_path / "r.docx"),
+                      mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document").json()
+        _wait_ready(c, doc["results"][0]["document_id"])
+        cid = c.post("/api/conversations", json={"title": ""}, headers=H).json()["id"]
+        provider.replies = ["One [S1].\nSTATUS: partial", "Two [S1].\nSTATUS: sufficient"]
+        first = _events(c.post(f"/api/conversations/{cid}/messages", json={"question": "Explain fib in Python"},
+                               headers=H))[-1]["message"]
+        cite = first["citations"][0]
+        assert cite["page"] is None and ("paragraph" in cite["locator"] or cite["locator"].startswith("§"))
+        second = _events(c.post(f"/api/messages/{first['id']}/regenerate", headers=H))[-1]["message"]
+        assert second["content"].startswith("Two")
+        conv = c.get(f"/api/conversations/{cid}").json()
+        assert conv["title"] == "Explain fib in Python"
+        assert [m["id"] for m in conv["messages"] if m["role"] == "assistant"] == [second["id"]]
+        assert c.patch(f"/api/conversations/{cid}", json={"title": "Fib"}, headers=H).json()["title"] == "Fib"
+        assert c.get("/api/conversations").json()["conversations"][0]["title"] == "Fib"
+        assert c.delete(f"/api/conversations/{cid}", headers=H).status_code == 204
+        assert c.get(f"/api/conversations/{cid}").status_code == 404
+        # DOCX originals download instead of rendering inline
+        version_id = c.get(f"/api/documents/{doc['results'][0]['document_id']}").json()["versions"][0]["id"]
+        assert "attachment" in c.get(f"/api/versions/{version_id}/file").headers["content-disposition"]
+        assert c.delete(f"/api/documents/{doc['results'][0]['document_id']}", headers=H).status_code == 204
+        assert c.get("/api/documents").json()["documents"] == []
 
 
-def test_rejects_an_unknown_document(client, calls):
-    response = client.post("/api/ask", json={"question": "Who played Friday?", "document": "missing.pdf"})
-    assert response.status_code == 404
-    assert "missing.pdf" in response.json()["detail"]
-    assert calls == []
+def test_model_unavailable_is_reported(env):
+    from eventwise.llm import LLMUnavailable
 
-
-def test_missing_index_is_unavailable():
-    def loader():
-        raise IndexUnavailable("No index at .cache/index. Build it with: python -m eventwise.indexing data/")
-
-    app = create_app(loader=loader)
-    with TestClient(app) as test_client:
-        documents = test_client.get("/api/documents")
-        ask = test_client.post("/api/ask", json={"question": "Who played Friday?"})
-    assert documents.status_code == 503
-    assert "No index" in documents.json()["detail"]
-    assert ask.status_code == 503
-
-
-def test_missing_api_key_is_unavailable(monkeypatch):
-    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
-    app = create_app(loader=lambda: (retriever(), object()))
-    with TestClient(app) as test_client:
-        documents = test_client.get("/api/documents")
-        ask = test_client.post("/api/ask", json={"question": "Who played Friday?"})
-    assert documents.status_code == 200
-    assert ask.status_code == 503
-    assert "OPENAI_API_KEY" in ask.json()["detail"]
-
-
-def test_model_failure_is_a_bad_gateway(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-a-real-key")
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("upstream failed")
-
-    monkeypatch.setattr("eventwise.api.app.answer_question", fail)
-    app = create_app(loader=lambda: (retriever(), object()))
-    with TestClient(app) as test_client:
-        response = test_client.post("/api/ask", json={"question": "Who played Friday?"})
-    assert response.status_code == 502
-    assert response.json()["detail"] == "The model request failed. Try again in a moment."
-    assert "upstream failed" not in response.text
-    assert "sk-test" not in response.text
-
-
-def test_citation_without_an_index_unit_keeps_the_pipeline_text(monkeypatch):
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-not-a-real-key")
-
-    def fake_answer(*args, **kwargs):
-        return answer(citations=[Citation(element_id="missing", citation="notes.docx — paragraph 4", kind="text")])
-
-    monkeypatch.setattr("eventwise.api.app.answer_question", fake_answer)
-    bare = SimpleNamespace(index=SimpleNamespace(documents={"a": {"doc_name": "notes.docx"}}), primary={}, units=[])
-    app = create_app(loader=lambda: (bare, object()))
-    with TestClient(app) as test_client:
-        response = test_client.post("/api/ask", json={"question": "Where is it?"})
-    assert response.status_code == 200
-    citation = response.json()["citations"][0]
-    assert citation["element_id"] == "missing"
-    assert citation["citation"] == "notes.docx — paragraph 4"
-    assert citation["kind"] == "text"
-    assert citation["document"] is None
-    assert citation["page"] is None
-    assert citation["section"] is None
-    assert citation["label"] is None
-
-
-def test_frontend_is_served_without_html_injection():
-    page = (create_app(loader=lambda: (retriever(), object())))
-    with TestClient(page) as test_client:
-        response = test_client.get("/")
-        script = test_client.get("/static/app.js")
-    assert response.status_code == 200
-    assert "EventWise AI" in response.text
-    assert script.status_code == 200
-    assert "innerHTML" not in script.text
-    assert "insertAdjacentHTML" not in script.text
-    assert "textContent" in script.text
+    settings, _ = env
+    provider = FakeProvider(error=LLMUnavailable("refused"))
+    with _client(settings, provider) as c:
+        cid = c.post("/api/conversations", json={}, headers=H).json()["id"]
+        r = c.post(f"/api/conversations/{cid}/messages?stream=false", json={"question": "hi"}, headers=H)
+        assert r.status_code == 503 and "Ollama" in r.json()["message"]
