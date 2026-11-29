@@ -1,6 +1,6 @@
 """Local web application: library, cited chat, learning items and settings.
 
-Everything runs on this machine: SQLite under ``var/``, the MiniLM embedder in
+Everything runs on this machine: PostgreSQL on localhost, the MiniLM embedder in
 process, and generation through a local Ollama server. The server binds to
 loopback only, rejects foreign Host/Origin headers and requires a custom
 header on state-changing requests, so other websites cannot drive it.
@@ -189,14 +189,12 @@ def _sse(events: Iterator[dict[str, Any]]) -> StreamingResponse:
 
 
 def _backup_before_migration(settings: Settings, db: Database) -> Path | None:
-    if not settings.database.exists() or settings.database.stat().st_size == 0:
-        return None
     status = migration_status(db)
     if not status["pending"] or status["current"] == 0:
         return None
     settings.backups_dir.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    target = settings.backups_dir / f"eventwise-pre-migration-{stamp}.db"
+    target = settings.backups_dir / f"eventwise-pre-migration-{stamp}.sql"
     db.backup(target)
     log.info("pre-migration backup written", extra={"event": "backup", "path": str(target)})
     return target
@@ -324,12 +322,13 @@ def create_app(settings: Settings | None = None, embedder=None, provider_factory
     @app.get("/api/health")
     def health(request: Request) -> dict[str, Any]:
         s = st(request)
-        db_info: dict[str, Any] = {"path": str(settings.database)}
+        db_info: dict[str, Any] = {"url": settings.database.split("@")[-1]}
         try:
             mig = migration_status(s.db)
+            with s.db.read() as conn:
+                size = conn.execute("SELECT pg_database_size(current_database())").fetchone()[0]
             db_info.update(ok=True, schema_version=mig["current"], latest_schema=mig["latest"],
-                           size_mb=round(settings.database.stat().st_size / 1e6, 2),
-                           **DocumentRepository(s.db).counts())
+                           size_mb=round(size / 1e6, 2), **DocumentRepository(s.db).counts())
         except Exception as exc:
             db_info.update(ok=False, error=str(exc))
         runtime = s.chat.runtime()

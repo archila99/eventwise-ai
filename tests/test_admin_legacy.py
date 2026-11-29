@@ -72,14 +72,29 @@ def test_legacy_dry_run_writes_nothing(tmp_path):
     assert not settings.documents_dir.exists() or not any(settings.documents_dir.rglob("*.pdf"))
 
 
+def _restore(dump):
+    """Load a dump into a scratch database and return its URL."""
+    import subprocess
+    base = ["docker", "compose", "-f", str(__import__("pathlib").Path(__file__).resolve().parents[1] / "docker-compose.yml"),
+            "exec", "-T", "db", "psql", "-U", "eventwise", "-d", "postgres", "-v", "ON_ERROR_STOP=1"]
+    subprocess.run([*base, "-c", "DROP DATABASE IF EXISTS eventwise_backup"], check=True, capture_output=True)
+    subprocess.run([*base, "-c", "CREATE DATABASE eventwise_backup OWNER eventwise"], check=True, capture_output=True)
+    load = ["docker", "compose", "-f", base[3], "exec", "-T", "db", "psql", "-U", "eventwise",
+            "-d", "eventwise_backup", "-v", "ON_ERROR_STOP=1"]
+    subprocess.run(load, input=dump.read_bytes(), check=True, capture_output=True)
+    return "postgresql://eventwise:eventwise@127.0.0.1:5433/eventwise_backup"
+
+
 def test_backup_and_verify_detect_tampering(tmp_path):
     _, _, _, index_dir, extracted = _legacy(tmp_path)
     settings = make_settings(tmp_path)
     db = make_db(settings)
     import_legacy(settings, db, index_dir, extracted, root=tmp_path)
     copy = backup(settings)
-    assert copy.is_file() and Database(copy).integrity_check() == []
-    with Database(copy).read() as conn:
+    assert copy.is_file() and b"PostgreSQL database dump" in copy.read_bytes()[:200]
+    restored = _restore(copy)
+    assert Database(restored).integrity_check() == []
+    with Database(restored).read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM documents").fetchone()[0] == 2
     version = DocumentRepository(db).list_documents()[0]
     stored = DocumentRepository(db).version(version["latest_version_id"])["stored_path"]

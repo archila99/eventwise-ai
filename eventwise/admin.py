@@ -2,10 +2,11 @@
 
     python -m eventwise.admin migrate            # back up (if needed) and apply pending migrations
     python -m eventwise.admin status             # schema version and record counts
-    python -m eventwise.admin backup [--out F]   # consistent copy of the database (SQLite backup API)
+    python -m eventwise.admin backup [--out F]   # pg_dump of the database
     python -m eventwise.admin verify             # integrity, files, hashes, vectors
     python -m eventwise.admin import PATH...     # add PDF/DOCX files or folders and process them now
     python -m eventwise.admin import-legacy      # copy the old .cache index into the library (no re-embedding)
+    python -m eventwise.admin import-sqlite PATH # copy an existing SQLite library (ids preserved, file kept)
     python -m eventwise.admin reprocess --outdated
 """
 
@@ -19,6 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .db import Database, apply_migrations, migration_status
+from .db.connection import as_dict
 from .db.repositories import DocumentRepository
 from .settings import PROJECT_ROOT, Settings
 
@@ -37,17 +39,16 @@ def _open(settings: Settings, migrate: bool = True) -> Database:
 
 def backup(settings: Settings, out: Path | None = None, label: str = "manual") -> Path:
     db = Database(settings.database)
-    target = out or settings.backups_dir / f"eventwise-{label}-{_stamp()}.db"
+    target = out or settings.backups_dir / f"eventwise-{label}-{_stamp()}.sql"
     target.parent.mkdir(parents=True, exist_ok=True)
     db.backup(target)
-    problems = Database(target).integrity_check()
-    if problems:
-        raise RuntimeError(f"backup integrity check failed: {problems[:5]}")
+    if b"PostgreSQL database dump" not in target.read_bytes()[:200]:
+        raise RuntimeError(f"backup at {target} is not a PostgreSQL dump")
     return target
 
 
 def cmd_migrate(settings: Settings, args) -> int:
-    existed = settings.database.exists()
+    existed = Database(settings.database).reachable()
     db = _open(settings, migrate=False)
     status = migration_status(db)
     if not status["pending"]:
@@ -61,8 +62,8 @@ def cmd_migrate(settings: Settings, args) -> int:
 
 
 def cmd_status(settings: Settings, args) -> int:
-    if not settings.database.exists():
-        print(f"No database at {settings.database}")
+    if not Database(settings.database).reachable():
+        print(f"Cannot reach {settings.database}")
         return 1
     db = _open(settings, migrate=False)
     out = {"database": str(settings.database), "migrations": migration_status(db),
@@ -72,8 +73,8 @@ def cmd_status(settings: Settings, args) -> int:
 
 
 def cmd_backup(settings: Settings, args) -> int:
-    if not settings.database.exists():
-        print(f"No database at {settings.database}", file=sys.stderr)
+    if not Database(settings.database).reachable():
+        print(f"Cannot reach {settings.database}", file=sys.stderr)
         return 1
     print(f"Backup written to {backup(settings, Path(args.out) if args.out else None)}")
     print(f"Original documents are stored in {settings.documents_dir} (copy that folder to back them up).")
@@ -82,9 +83,9 @@ def cmd_backup(settings: Settings, args) -> int:
 
 def verify(settings: Settings, db: Database) -> list[str]:
     problems: list[str] = []
-    problems += [f"SQLite: {p}" for p in db.integrity_check()[:20]]
+    problems += [f"database: {p}" for p in db.integrity_check()[:20]]
     with db.read() as conn:
-        versions = [dict(r) for r in conn.execute("SELECT * FROM document_versions")]
+        versions = [as_dict(r) for r in conn.execute("SELECT * FROM document_versions")]
         for v in versions:
             label = f"version {v['id']} ({v['original_filename']})"
             path = settings.data_dir / v["stored_path"]
@@ -104,7 +105,7 @@ def verify(settings: Settings, db: Database) -> list[str]:
             chunks = conn.execute("SELECT COUNT(*) FROM chunks WHERE version_id = ?", (v["id"],)).fetchone()[0]
             good = conn.execute(
                 "SELECT COUNT(*) FROM embeddings e JOIN chunks c ON c.id = e.chunk_id WHERE c.version_id = ? "
-                "AND length(e.vector) = e.dim * 4", (v["id"],)).fetchone()[0]
+                "AND vector_dims(e.embedding) = 384 AND e.dim <= 384", (v["id"],)).fetchone()[0]
             if chunks == 0 or good != chunks:
                 problems.append(f"{label}: {chunks} chunks but {good} valid embeddings")
     return problems
@@ -160,7 +161,7 @@ def cmd_import_legacy(settings: Settings, args) -> int:
     from .library.legacy import import_legacy
 
     db = _open(settings)
-    if not args.dry_run and settings.database.exists():
+    if not args.dry_run and Database(settings.database).reachable():
         print(f"Backup written to {backup(settings, label='pre-legacy-import')}")
     report = import_legacy(settings, db, Path(args.index), Path(args.extracted), dry_run=args.dry_run,
                            embedder_name=f"st:{settings.embedding_model}")
@@ -180,6 +181,17 @@ def cmd_import_legacy(settings: Settings, args) -> int:
     return 1 if data["failed"] else 0
 
 
+def cmd_import_sqlite(settings: Settings, args) -> int:
+    from .db.sqlite_import import import_sqlite
+
+    db = _open(settings)
+    counts = import_sqlite(Path(args.path), db)
+    print(json.dumps(counts))
+    problems = verify(settings, db)
+    print("Verification: OK" if not problems else "Verification problems:\n- " + "\n- ".join(problems))
+    return 1 if problems else 0
+
+
 def cmd_reprocess(settings: Settings, args) -> int:
     from .library.service import EXTRACTOR_VERSION
 
@@ -188,7 +200,7 @@ def cmd_reprocess(settings: Settings, args) -> int:
         sql = "SELECT id, original_filename FROM document_versions WHERE status IN ('ready', 'failed')"
         if args.outdated:
             sql += f" AND COALESCE(extractor_version, '') != '{EXTRACTOR_VERSION}'"
-        rows = [dict(r) for r in conn.execute(sql)]
+        rows = [as_dict(r) for r in conn.execute(sql)]
     if args.version:
         rows = [r for r in rows if r["id"] in args.version]
     if not rows:
@@ -224,6 +236,8 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--index", default=str(PROJECT_ROOT / ".cache" / "index"))
     p.add_argument("--extracted", default=str(PROJECT_ROOT / ".cache" / "extracted"))
     p.add_argument("--dry-run", action="store_true")
+    p = sub.add_parser("import-sqlite")
+    p.add_argument("path")
     p = sub.add_parser("reprocess")
     p.add_argument("--outdated", action="store_true", help="Only versions made by an older extractor")
     p.add_argument("--version", type=int, action="append", help="Specific version IDs")
@@ -234,7 +248,8 @@ def main(argv: list[str] | None = None) -> int:
 
     configure_logging(settings.logs_dir, "WARNING")
     handlers = {"migrate": cmd_migrate, "status": cmd_status, "backup": cmd_backup, "verify": cmd_verify,
-                "import": cmd_import, "import-legacy": cmd_import_legacy, "reprocess": cmd_reprocess}
+                "import": cmd_import, "import-legacy": cmd_import_legacy, "import-sqlite": cmd_import_sqlite,
+                "reprocess": cmd_reprocess}
     return handlers[args.command](settings, args)
 
 

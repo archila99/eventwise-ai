@@ -109,7 +109,8 @@ def test_settings_from_env(tmp_path):
     s = Settings.from_env({"EVENTWISE_DATA_DIR": str(tmp_path), "EVENTWISE_LLM_MODEL": "llama3:latest",
                            "EVENTWISE_LLM_NUM_CTX": "8192", "EVENTWISE_PORT": "8100"}, load_dotenv=False)
     assert s.data_dir == tmp_path and s.llm_model == "llama3:latest" and s.llm_num_ctx == 8192 and s.port == 8100
-    assert s.database == tmp_path / "eventwise.db"
+    assert s.database.startswith("postgresql://") and s.database.endswith("/eventwise")
+    assert "****" in s.public_dict()["database"]
     assert "llm_api_key" not in s.public_dict() or not s.public_dict()["llm_api_key"]
 
 

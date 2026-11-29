@@ -121,7 +121,7 @@ def import_legacy(settings: Settings, db: Database, index_dir: Path, extracted_d
                 n_chunks = conn.execute("SELECT COUNT(*) FROM chunks WHERE version_id = ?", (version_id,)).fetchone()[0]
                 n_vectors = conn.execute(
                     "SELECT COUNT(*) FROM embeddings e JOIN chunks c ON c.id = e.chunk_id WHERE c.version_id = ? "
-                    "AND length(e.vector) = ?", (version_id, dim * 4)).fetchone()[0]
+                    "AND e.dim = ? AND vector_dims(e.embedding) = 384", (version_id, dim)).fetchone()[0]
                 if n_chunks != len(units) or n_vectors != len(units):
                     raise RuntimeError(f"verification failed: {n_chunks} chunks / {n_vectors} vectors, "
                                        f"expected {len(units)}")

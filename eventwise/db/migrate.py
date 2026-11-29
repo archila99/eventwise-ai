@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
-from .connection import Database
+from .connection import Database, as_dict
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent / "migrations"
 _NAME = re.compile(r"^(\d{4})_([\w-]+)\.sql$")
@@ -50,14 +50,15 @@ def _ensure_table(db: Database) -> None:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS schema_migrations ("
             " version INTEGER PRIMARY KEY, name TEXT NOT NULL, checksum TEXT NOT NULL,"
-            " applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')))"
+            " applied_at TEXT NOT NULL DEFAULT (to_char(clock_timestamp() AT TIME ZONE 'UTC',"
+            " 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')))"
         )
 
 
 def migration_status(db: Database, directory: Path = MIGRATIONS_DIR) -> dict:
     _ensure_table(db)
     with db.read() as conn:
-        applied = {r["version"]: dict(r) for r in conn.execute("SELECT * FROM schema_migrations")}
+        applied = {r["version"]: as_dict(r) for r in conn.execute("SELECT * FROM schema_migrations")}
     available = discover(directory)
     modified = [m.version for m in available if m.version in applied and applied[m.version]["checksum"] != m.checksum]
     pending = [m.version for m in available if m.version not in applied]
@@ -74,20 +75,11 @@ def apply_migrations(db: Database, directory: Path = MIGRATIONS_DIR) -> list[int
     for migration in discover(directory):
         if migration.version not in status["pending"]:
             continue
-        conn = db.connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            try:
-                for statement in _statements(migration.sql):
-                    conn.execute(statement)
-                conn.execute("INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)",
-                             (migration.version, migration.name, migration.checksum))
-            except BaseException:
-                conn.execute("ROLLBACK")
-                raise
-            conn.execute("COMMIT")
-        finally:
-            conn.close()
+        with db.transaction() as conn:
+            for statement in _statements(migration.sql):
+                conn.execute(statement)
+            conn.execute("INSERT INTO schema_migrations (version, name, checksum) VALUES (?, ?, ?)",
+                         (migration.version, migration.name, migration.checksum))
         done.append(migration.version)
     return done
 

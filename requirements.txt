@@ -12,6 +12,9 @@ rank-bm25==0.2.2
 # openai is used only as a client for OpenAI-compatible *local* servers and by eval/run_qa_eval.py.
 openai==3.37.0
 python-dotenv==1.2.4
+# PostgreSQL + pgvector (Docker Compose). Ollama stays native.
+psycopg[binary]==3.3.9
+pgvector==0.5.1
 # Local web application
 fastapi==0.162.0
 uvicorn==0.54.0

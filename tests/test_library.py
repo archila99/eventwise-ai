@@ -104,7 +104,8 @@ def test_docx_processing_keeps_code_and_sections(env, tmp_path):
         status = conn.execute("SELECT status FROM document_versions WHERE id = ?", (result.version_id,)).fetchone()
     assert status[0] == "ready"
     assert "    return fib(n - 1) + fib(n - 2)" in row["text"]
-    assert json.loads(row["data"])["location"]["paragraph"] is not None
+    data = row["data"] if isinstance(row["data"], dict) else json.loads(row["data"])
+    assert data["location"]["paragraph"] is not None
     service.stop()
 
 

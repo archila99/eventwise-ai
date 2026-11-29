@@ -7,7 +7,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from eventwise.api.app import create_app
-from tests.platform_helpers import FakeEmbedder, FakeProvider, make_settings
+from tests.platform_helpers import FakeEmbedder, FakeProvider, make_db, make_settings
 from tests.test_code_extraction import make_code_docx, make_code_pdf
 
 H = {"X-EventWise-Request": "1"}
@@ -22,7 +22,9 @@ def _client(settings, provider, embedder=None):
 
 @pytest.fixture
 def env(tmp_path):
-    return make_settings(tmp_path), FakeProvider()
+    settings = make_settings(tmp_path)
+    make_db(settings)
+    return settings, FakeProvider()
 
 
 def _wait_ready(client, document_id, timeout=60):

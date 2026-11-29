@@ -7,7 +7,6 @@ the others open their own short transaction.
 from __future__ import annotations
 
 import json
-import sqlite3
 from datetime import datetime, timezone
 from typing import Any, Iterable
 
@@ -22,23 +21,41 @@ def utcnow() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z"
 
 
-def _row(row: sqlite3.Row | None, json_fields: Iterable[str] = ()) -> dict[str, Any] | None:
+def _row(row, json_fields: Iterable[str] = ()) -> dict[str, Any] | None:
     if row is None:
         return None
-    out = dict(row)
+    out = {key: row[key] for key in row.keys()}
     for key in json_fields:
         if key in out and isinstance(out[key], str):
             out[key] = json.loads(out[key])
     return out
 
 
-def _rows(rows: Iterable[sqlite3.Row], json_fields: Iterable[str] = ()) -> list[dict[str, Any]]:
+def _rows(rows, json_fields: Iterable[str] = ()) -> list[dict[str, Any]]:
     fields = tuple(json_fields)
     return [_row(r, fields) for r in rows]  # type: ignore[misc]
 
 
 def _like(text: str) -> str:
     return "%" + text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _pad(vector: np.ndarray) -> np.ndarray:
+    """Fit a vector into the 384-d column. Zero padding does not change cosine similarity."""
+    values = np.ascontiguousarray(np.asarray(vector, dtype=np.float32).reshape(-1))
+    if values.size > 384:
+        raise ValueError(f"embedding has {values.size} dimensions; the library stores 384")
+    if values.size == 384:
+        return values
+    padded = np.zeros(384, dtype=np.float32)
+    padded[:values.size] = values
+    return padded
+
+
+def _trim(stored, dim: int) -> np.ndarray:
+    if hasattr(stored, "to_numpy"):
+        stored = stored.to_numpy()
+    return np.asarray(stored, dtype=np.float32)[:dim].copy()
 
 
 # ======================================================================= library
@@ -50,7 +67,7 @@ class DocumentRepository:
 
     # ------------------------------------------------------------ state
     @staticmethod
-    def bump_generation(conn: sqlite3.Connection) -> None:
+    def bump_generation(conn) -> None:
         conn.execute("UPDATE library_state SET generation = generation + 1 WHERE id = 1")
 
     def generation(self) -> int:
@@ -66,7 +83,7 @@ class DocumentRepository:
         return _row(row, self.VERSION_JSON)
 
     @staticmethod
-    def create_version(conn: sqlite3.Connection, *, title: str, original_filename: str, sha256: str,
+    def create_version(conn, *, title: str, original_filename: str, sha256: str,
                        stored_path: str, file_type: str, size_bytes: int, source: str = "upload",
                        document_id: int | None = None, label: str | None = None) -> tuple[int, int]:
         if document_id is None:
@@ -121,7 +138,7 @@ class DocumentRepository:
         return _rows(rows)
 
     @staticmethod
-    def replace_content(conn: sqlite3.Connection, version_id: int, doc: dict[str, Any], units: list,
+    def replace_content(conn, version_id: int, doc: dict[str, Any], units: list,
                         vectors: np.ndarray, embedder: str, extractor_version: str, units_version: str) -> dict:
         """Replace all extracted content of a version (pages, sections, elements, chunks, embeddings)."""
         if len(units) != len(vectors):
@@ -160,8 +177,8 @@ class DocumentRepository:
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (version_id, element_ids[unit.element_id], unit.unit_id, i, unit.kind, unit.content,
                  unit.search_text, json.dumps(unit.to_dict(), ensure_ascii=False))).lastrowid
-            conn.execute("INSERT INTO embeddings (chunk_id, model, dim, vector) VALUES (?, ?, ?, ?)",
-                         (chunk_id, embedder, dim, np.ascontiguousarray(vector, dtype=np.float32).tobytes()))
+            conn.execute("INSERT INTO embeddings (chunk_id, model, dim, embedding) VALUES (?, ?, ?, ?)",
+                         (chunk_id, embedder, dim, _pad(vector)))
         stats = {"elements": len(element_ids), "chunks": len(units), "sections": len(sections),
                  "pages": len(doc.get("pages") or []),
                  "kinds": {k: sum(1 for e in doc.get("elements") or [] if e["kind"] == k)
@@ -269,7 +286,7 @@ class DocumentRepository:
                 self.bump_generation(conn)
 
     @staticmethod
-    def ensure_tag(conn: sqlite3.Connection, kind: str, name: str) -> int:
+    def ensure_tag(conn, kind: str, name: str) -> int:
         name = " ".join((name or "").split())
         if kind not in TAG_KINDS or not name:
             raise ValueError(f"invalid tag {kind}:{name}")
@@ -326,17 +343,17 @@ class DocumentRepository:
     def search_corpus(self) -> tuple[list[dict[str, Any]], list[bytes], dict[str, dict[str, Any]]]:
         """Chunks and vectors of the current, ready version of every document."""
         with self.db.read() as conn:
-            docs = {r["doc_key"]: dict(r) for r in conn.execute(
+            docs = {r["doc_key"]: {k: r[k] for k in r.keys()} for r in conn.execute(
                 "SELECT v.doc_key, v.id AS version_id, v.stored_path, v.file_type, v.label AS version_label, "
                 "v.embedder, d.id AS document_id, d.title, d.edition FROM documents d "
                 "JOIN document_versions v ON v.id = d.current_version_id WHERE v.status = 'ready'")}
             rows = conn.execute(
-                "SELECT c.unit, e.vector, e.model FROM chunks c JOIN embeddings e ON e.chunk_id = c.id "
+                "SELECT c.unit, e.embedding, e.dim, e.model FROM chunks c JOIN embeddings e ON e.chunk_id = c.id "
                 "JOIN documents d ON d.current_version_id = c.version_id "
                 "JOIN document_versions v ON v.id = c.version_id WHERE v.status = 'ready' "
                 "ORDER BY c.version_id, c.ordinal").fetchall()
-        units = [json.loads(r["unit"]) for r in rows]
-        vectors = [r["vector"] for r in rows]
+        units = [r["unit"] if isinstance(r["unit"], dict) else json.loads(r["unit"]) for r in rows]
+        vectors = [_trim(r["embedding"], r["dim"]) for r in rows]
         models = {r["model"] for r in rows}
         for info in docs.values():
             info["embedders"] = sorted(models)
@@ -680,12 +697,12 @@ class SettingsRepository:
 
     def all(self) -> dict[str, Any]:
         with self.db.read() as conn:
-            return {r["key"]: json.loads(r["value"]) for r in conn.execute("SELECT key, value FROM app_settings")}
+            return {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM app_settings")}
 
     def update(self, values: dict[str, Any]) -> None:
         with self.db.transaction() as conn:
             for key, value in values.items():
                 conn.execute(
                     "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) "
-                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    "ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                     (key, json.dumps(value), utcnow()))

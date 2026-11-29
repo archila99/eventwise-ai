@@ -1,6 +1,6 @@
 """Hybrid retrieval over the persistent library.
 
-Chunks and embeddings live in SQLite. ``LibraryIndex`` loads the current,
+Chunks and embeddings live in PostgreSQL (pgvector). ``LibraryIndex`` loads the current,
 ready version of every document into the existing ``HybridRetriever`` (BM25 +
 dense vectors + RRF) and reloads only when the library generation changes,
 so questions never trigger document processing.
@@ -74,9 +74,8 @@ class LibraryIndex:
             if info:
                 unit.doc_name = info["title"]
             units.append(unit)
-        dim = len(blobs[0]) // 4 if blobs else (self.embedder.dim if self.embedder else 0) or 384
-        vectors = (np.frombuffer(b"".join(blobs), dtype=np.float32).reshape(len(blobs), dim).copy()
-                   if blobs else np.zeros((0, dim), dtype=np.float32))
+        dim = int(blobs[0].shape[0]) if blobs else (self.embedder.dim if self.embedder else 0) or 384
+        vectors = np.vstack(blobs).astype(np.float32, copy=False) if blobs else np.zeros((0, dim), np.float32)
         embedders = sorted({m for info in docs.values() for m in info.get("embedders", [])})
         manifest = {
             "embedder": embedders[0] if len(embedders) == 1 else "",

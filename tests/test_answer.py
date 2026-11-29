@@ -598,6 +598,7 @@ def test_model_override_and_search_filters():
 
 def test_cli_reports_a_missing_library(monkeypatch, capsys, tmp_path):
     monkeypatch.setenv("EVENTWISE_DATA_DIR", str(tmp_path / "var"))
+    monkeypatch.setenv("EVENTWISE_DATABASE_URL", "postgresql://eventwise:eventwise@127.0.0.1:1/none")
     assert main(["What is recursion?"]) == 2
     assert "no library database" in capsys.readouterr().err
 

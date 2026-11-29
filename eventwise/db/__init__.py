@@ -1,4 +1,4 @@
-"""SQLite persistence: connection management, migrations and repositories."""
+"""PostgreSQL persistence: connection management, migrations and repositories."""
 
 from .connection import Database, IntegrityViolation, NotFound
 from .migrate import apply_migrations, migration_status

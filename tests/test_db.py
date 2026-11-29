@@ -1,4 +1,4 @@
-"""Migrations, constraints and repositories on an isolated SQLite database."""
+"""Migrations, constraints and repositories on the PostgreSQL test database."""
 
 import numpy as np
 import pytest
@@ -22,16 +22,17 @@ def _version(db, sha="a" * 64, title="Clean Code", path=None):
 
 
 def test_migrations_apply_once_and_are_recorded(tmp_path):
-    db = Database(tmp_path / "x.db")
+    db = Database(make_settings(tmp_path).database)
+    db.recreate_schema()
     first = apply_migrations(db)
     assert first and first[0] == 1
     assert apply_migrations(db) == []
     status = migration_status(db)
     assert status["current"] == status["latest"] and not status["pending"] and not status["modified"]
     with db.read() as conn:
-        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
-        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        tables = {r[0] for r in conn.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'public'")}
+        assert conn.execute("SELECT extname FROM pg_extension WHERE extname = 'vector'").fetchone()[0] == "vector"
     for table in ("documents", "document_versions", "pages", "sections", "elements", "chunks", "embeddings",
                   "tags", "document_tags", "conversations", "messages", "citations", "saved_answers",
                   "bookmarks", "notes", "app_settings", "library_state"):
@@ -39,13 +40,19 @@ def test_migrations_apply_once_and_are_recorded(tmp_path):
 
 
 def test_modified_migration_is_detected(tmp_path):
-    db = Database(tmp_path / "x.db")
+    db = Database(make_settings(tmp_path).database)
     apply_migrations(db)
-    with db.transaction() as conn:
-        conn.execute("UPDATE schema_migrations SET checksum = 'changed' WHERE version = 1")
-    assert migration_status(db)["modified"]
-    with pytest.raises(RuntimeError):
-        apply_migrations(db)
+    with db.read() as conn:
+        original = conn.execute("SELECT checksum FROM schema_migrations WHERE version = 1").fetchone()[0]
+    try:
+        with db.transaction() as conn:
+            conn.execute("UPDATE schema_migrations SET checksum = 'changed' WHERE version = 1")
+        assert migration_status(db)["modified"]
+        with pytest.raises(RuntimeError):
+            apply_migrations(db)
+    finally:
+        with db.transaction() as conn:
+            conn.execute("UPDATE schema_migrations SET checksum = ? WHERE version = 1", (original,))
 
 
 def test_duplicate_sha_is_rejected_by_constraint(db):
@@ -102,7 +109,7 @@ def test_replace_content_persists_everything_and_bumps_generation(db):
     assert doc["title"] == "Design Patterns" and doc["authors"] == "GoF"
     assert doc["versions"][0]["status"] == "ready"
     units, blobs, docs = repo.search_corpus()
-    assert len(units) == 1 and len(blobs[0]) == 8 * 4 and key in docs
+    assert len(units) == 1 and blobs[0].shape == (8,) and key in docs
     with db.read() as conn:
         assert conn.execute("SELECT COUNT(*) FROM sections").fetchone()[0] == 1
     # wrong vector size is refused

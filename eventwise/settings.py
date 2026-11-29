@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+DEFAULT_DATABASE_URL = "postgresql://eventwise:eventwise@127.0.0.1:5433/eventwise"
 
 
 def load_env_file(path: Path | None = None) -> None:
@@ -50,7 +51,7 @@ def is_local_url(url: str) -> bool:
 @dataclass(frozen=True)
 class Settings:
     data_dir: Path = PROJECT_ROOT / "var"
-    db_path: Path | None = None
+    database_url: str = DEFAULT_DATABASE_URL
     model_cache_dir: Path = PROJECT_ROOT / ".cache" / "models"
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
 
@@ -75,8 +76,8 @@ class Settings:
     extra: dict[str, Any] = field(default_factory=dict)
 
     @property
-    def database(self) -> Path:
-        return self.db_path or self.data_dir / "eventwise.db"
+    def database(self) -> str:
+        return self.database_url
 
     @property
     def documents_dir(self) -> Path:
@@ -100,6 +101,8 @@ class Settings:
     def validate(self) -> None:
         if self.llm_provider not in ("ollama", "openai_compatible"):
             raise ValueError(f"EVENTWISE_LLM_PROVIDER must be 'ollama' or 'openai_compatible', got {self.llm_provider!r}")
+        if self.offline and not is_local_url(self.database_url):
+            raise ValueError("Offline mode allows only a local database. Set EVENTWISE_OFFLINE=false to allow a remote one.")
         if self.offline and not is_local_url(self.llm_base_url):
             raise ValueError(
                 f"Offline mode allows only local LLM endpoints; {self.llm_base_url} is not local. "
@@ -119,7 +122,7 @@ class Settings:
         data_dir = _path(g("EVENTWISE_DATA_DIR"), d.data_dir)
         settings = cls(
             data_dir=data_dir,
-            db_path=_path(g("EVENTWISE_DB_PATH"), data_dir / "eventwise.db") if g("EVENTWISE_DB_PATH") else None,
+            database_url=g("EVENTWISE_DATABASE_URL") or d.database_url,
             model_cache_dir=_path(g("EVENTWISE_MODEL_CACHE"), d.model_cache_dir),
             embedding_model=g("EVENTWISE_EMBEDDING_MODEL") or d.embedding_model,
             llm_provider=(g("EVENTWISE_LLM_PROVIDER") or d.llm_provider).strip().lower(),
@@ -145,10 +148,14 @@ class Settings:
         """Settings safe to show in the UI (no API key)."""
         out = {}
         for f in fields(self):
-            if f.name in ("llm_api_key", "extra"):
+            if f.name in ("llm_api_key", "extra", "database_url"):
                 continue
             value = getattr(self, f.name)
             out[f.name] = str(value) if isinstance(value, Path) else value
-        out["database"] = str(self.database)
+        parsed = urlparse(self.database)
+        shown = self.database
+        if parsed.password:
+            shown = self.database.replace(parsed.password, "****", 1)
+        out["database"] = shown
         out["llm_api_key_set"] = bool(self.llm_api_key)
         return out

@@ -655,7 +655,7 @@ async function loadSettings() {
       ["Address", hl.llm.base_url], ["Model", hl.llm.model], ["Installed", hl.llm.model_available ? "yes" : `no — run: ollama pull ${hl.llm.model}`],
       ["Capabilities", (hl.llm.capabilities || []).join(", ")], ["Offline mode", hl.offline ? "on (only local endpoints allowed)" : "off"]]);
     const d = hl.database;
-    dl("db-status", [["Status", d.ok ? "ok" : `error: ${d.error}`], ["File", d.path], ["Size", d.size_mb != null ? `${d.size_mb} MB` : null],
+    dl("db-status", [["Status", d.ok ? "ok" : `error: ${d.error}`], ["Server", d.url], ["Size", d.size_mb != null ? `${d.size_mb} MB` : null],
       ["Schema version", d.schema_version != null ? `${d.schema_version} of ${d.latest_schema}` : null],
       ["Documents", d.documents], ["Passages / embeddings", d.chunks != null ? `${d.chunks} / ${d.embeddings}` : null],
       ["Conversations", d.conversations], ["Failed documents", d.failed]]);

@@ -21,6 +21,14 @@ if ! curl -fsS --max-time 3 http://127.0.0.1:11434/api/version >/dev/null; then
   done
 fi
 
+if command -v docker >/dev/null; then
+  docker compose up -d db
+  for _ in $(seq 1 30); do
+    docker compose exec -T db pg_isready -U eventwise >/dev/null 2>&1 && break
+    sleep 1
+  done
+fi
+
 export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
 # new session: the server keeps running after this terminal closes
 .venv/bin/python - "$PIDFILE" <<'EOF'

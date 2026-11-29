@@ -30,9 +30,9 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = Settings.from_env()
     settings.validate()
-    if not settings.database.exists():
-        print(f"ERROR: no library database at {settings.database}. Start the app or run "
-              "`python -m eventwise.admin migrate` first.", file=sys.stderr)
+    if not Database(settings.database).reachable():
+        print(f"ERROR: no library database at {settings.database}. Start the database "
+              "(`docker compose up -d`) and run `python -m eventwise.admin migrate`.", file=sys.stderr)
         return 2
     db = Database(settings.database)
     apply_migrations(db)

@@ -78,9 +78,12 @@ class FakeProvider:
         return result
 
 
+TEST_DATABASE_URL = "postgresql://eventwise:eventwise@127.0.0.1:5433/eventwise_test"
+
+
 def make_settings(tmp_path: Path, **overrides) -> Settings:
     base = Settings(data_dir=tmp_path / "var", model_cache_dir=tmp_path / "models", llm_model="fake-model",
-                    extraction_timeout_s=120)
+                    database_url=TEST_DATABASE_URL, extraction_timeout_s=120)
     return base.with_overrides(**overrides) if overrides else base
 
 
@@ -88,4 +91,5 @@ def make_db(settings: Settings) -> Database:
     settings.data_dir.mkdir(parents=True, exist_ok=True)
     db = Database(settings.database)
     apply_migrations(db)
+    db.truncate()
     return db
