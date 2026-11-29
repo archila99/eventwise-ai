@@ -1,4 +1,4 @@
-# PostgreSQL + pgvector for EventWise. Ollama stays native on macOS (Metal).
+# PostgreSQL + pgvector for EventWise. Generation uses the OpenAI API, not this container.
 # Port 5433: Homebrew Postgres already listens on 5432. Bound to loopback only.
 services:
   db:

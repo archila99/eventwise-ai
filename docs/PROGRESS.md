@@ -29,6 +29,7 @@ Context: `docs/audit/` (read-only audit, 00–19). Backlog order: `docs/audit/18
 | 10 | OpenAI migration: Luna/Sol routing, usage table, spending cap, no local fallback | Done. Fake-client suite 214 passed, 26 skipped. Live rerun after the key was replaced: 7 questions, estimated $0.052, both books left in place. See `docs/testing/OPENAI.md` |
 | 11 | Accuracy: negation-aware SQL checks, follow-up context, unsupported citations, usage ledger | Done. Suite 219 passed, 26 skipped. Fourteen live questions, new spend $0.092. The reader warning no longer fires on "does not, by itself". See `docs/testing/OPENAI.md` |
 | 12 | Frontend: persistent light/dark theme, conversation sidebar, citations, library cards, usage board | Done. Suite 220 passed, 26 skipped. Playwright covers upload, duplicates, a code question, citations, saved answers, theme, usage, an offline error, and desktop/mobile overflow. The live check reused the existing books and conversation 42 and did not ask a new question. See `docs/testing/FRONTEND-E2E.md` |
+| 13 | Repository cleanup after the OpenAI migration | Done. Removed the file-index retrieval scorer and the competition dataset inspector, and two unused settings. Suite 221 passed, 25 skipped. Books, embeddings, conversations, and `var/eventwise.db` were not touched. See `docs/maintenance/REPOSITORY-CLEANUP.md` |
 
 ## Verified facts (this machine)
 
@@ -46,5 +47,5 @@ Context: `docs/audit/` (read-only audit, 00–19). Backlog order: `docs/audit/18
 
 1. `git status` on `feature/local-learning-platform`; read this file.
 2. Run tests: `HF_HUB_OFFLINE=1 .venv/bin/python -m pytest -p no:cacheprovider -q`.
-3. Playwright for the chat, library, learning, and settings screens is done (`tests/test_ui.py`). Continue milestone 8 with retrieval metrics and the 40-question set. Read `docs/testing/FINAL-REPORT.md` before repeating the ticket-counter investigation. Code-aware questions are in `docs/testing/CODE-QA.md`; do not delete conversations 7–10 or documents 77 and 78.
+3. Playwright for the chat, library, learning, and settings screens is done (`tests/test_ui.py`). The current architecture is `docs/ARCHITECTURE.md`. `docs/audit/` is the pre-migration audit. Continue milestone 8 with retrieval metrics and the 40-question set. Read `docs/testing/FINAL-REPORT.md` before repeating the ticket-counter investigation. Code-aware questions are in `docs/testing/CODE-QA.md`; do not delete conversations 7–10 or documents 77 and 78.
 4. Restart after prompt or migration changes with `scripts/stop.sh && scripts/start.sh`. That starts the Docker database and the app. It does not start Ollama. Put a valid `OPENAI_API_KEY` in `.env` before expecting answers. A rejected key is not retried until the process restarts.

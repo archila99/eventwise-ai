@@ -68,7 +68,7 @@ logs/
 # Original PDF and DOCX competition documents
 data/
 
-# Generated dataset analysis and extracted samples
+# Generated dataset analysis. The inspector script was removed; these outputs stay ignored.
 analysis/samples/
 analysis/inventory.json
 analysis/inventory_table.md
