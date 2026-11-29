@@ -1,12 +1,18 @@
 # Frontend end-to-end
 
-Playwright was not installed and no browser pass was run in this change.
+Playwright (`tests/test_ui.py`) drives the real frontend against a loopback app, the test database, and a fake model. It does not call OpenAI and it does not touch the uploaded books.
 
-What the current frontend already does, from the code rather than from a new browser run:
+The workflow covers:
 
-- The composer sends `question` with `trim()` only, so newlines survive until the API. The API used to destroy them; that is fixed server-side.
-- `setBusy` disables the Ask button while a stream is in progress.
-- Answer warnings render from `metadata.warnings` (`.warnings` in `frontend/styles.css`). The new claim warnings use that existing list.
-- Scope is the `filters` object on the message POST.
+- A PDF upload, the ready card (size, pages, chunks), a second upload reported as a duplicate, and cancelling deletion.
+- A new conversation, a Python snippet, Enter to send, a cited answer, and a general-knowledge section.
+- Saving the answer, opening a citation, and the source panel.
+- Dark theme stored in `localStorage` and still set after reload.
+- The learning list and its link back to the conversation.
+- The settings usage board (spend, token totals, model rows).
+- An offline library load, which shows the unreachable-server message.
+- Desktop and a 390px-wide layout, with no horizontal overflow.
 
-Not verified in a browser this pass: upload progress, duplicate detection, invalid files, delete, conversation rename, citation clicks, PDF page links, saved answers, bookmarks, notes, offline backend, offline Ollama, responsive layout, or console errors. Do not mark those as passed.
+Screenshots from that run are in `docs/testing/ui/before/` and `docs/testing/ui/after/`.
+
+A separate look at the running app (29 Nov 2026, no new question) confirmed both books, an existing Effective Java conversation with inline citations and a PDF page link, the month’s usage board, theme persistence, and no horizontal overflow at 1440px or 390px.

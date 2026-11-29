@@ -97,6 +97,13 @@ export function renderMarkdown(src, ctx = {}) {
       root.append(codeBlock(body.join("\n"), fence[2].toLowerCase(), ctx));
       continue;
     }
+    if (/^general knowledge \(not from your sources\)\.?$/i.test(line.trim())) {
+      flush();
+      const label = el("h3", null, line.trim());
+      root.append(label);
+      i++;
+      continue;
+    }
     const heading = line.match(/^(#{1,6})\s+(.*)$/);
     if (heading) {
       flush();
@@ -148,5 +155,21 @@ export function renderMarkdown(src, ctx = {}) {
     i++;
   }
   flush();
+  const startsSection = (node) => {
+    const text = (node.textContent || "").replace(/\s+/g, " ").trim();
+    return /^general knowledge \(not from your sources\)\.?$/i.test(text);
+  };
+  for (const head of [...root.children]) {
+    if (!startsSection(head)) continue;
+    const section = el("section", "general-knowledge");
+    head.replaceWith(section);
+    section.append(head);
+    let next = section.nextSibling;
+    while (next && !(next.nodeType === 1 && /^H[1-6]$/.test(next.tagName) && !startsSection(next))) {
+      const following = next.nextSibling;
+      section.append(next);
+      next = following;
+    }
+  }
   return root;
 }

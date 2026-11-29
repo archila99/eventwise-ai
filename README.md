@@ -1,243 +1,118 @@
 # EventWise AI
 
-EventWise AI answers questions about a local collection of PDF and DOCX documents. It retrieves evidence from those documents and asks a model to answer only from that evidence. Citations are checked before they are shown.
+EventWise is a personal software-engineering library. You upload PDF and DOCX books, ask questions in the browser, and get answers that cite the page they came from. A pasted code snippet is analysed with the question. Long conversations keep the original messages, a short recent window, and a rolling summary, and can look up an earlier snippet in the same chat.
 
-It was built for the Hartree Centre Cardiff Hub AI Pollination Student Competition, Challenge 1: Knowledge Management. This repository contains the application. It does not contain the competition documents, the ground-truth answers, or the generated search index.
+Retrieval and embeddings stay on this computer. The question, any code you attach, recent conversation context, and the retrieved passages are sent to OpenAI. The original files, the embeddings, and the full conversation are not.
 
-## Problem
+This release is the local learning platform that grew out of the October 2026 competition prototype. The competition history is below. `docs/audit/` is the record of that prototype, not the current design.
 
-The source material mixes prose, tables, and figures, sometimes across many files and in more than one language. A useful answer has to point to the page, section, table, or figure it came from, and it has to say when the documents do not contain the answer. EventWise keeps the original files on the machine that runs it, searches an extracted index locally, and sends only the retrieved passages to the model.
+## What it does
 
-## Key features
+- Upload PDF and DOCX books. Each file is extracted once (headings, text, tables, code, figure crops) and stored by SHA-256, so an identical upload is recognised and not processed again.
+- Search the library with BM25 and local MiniLM embeddings, fused by reciprocal rank fusion.
+- Answer with citations. Statements the books do not support are marked as general knowledge, and markers that were not in the retrieved passages are dropped.
+- Accept a code or SQL snippet with a question. One analysis call turns it into search terms. The original snippet is stored and checked against the answer.
+- Keep every question, answer, snippet, and citation in PostgreSQL. Recent exchanges are sent in full. Older turns are summarised in batches and can be retrieved inside the same conversation. Deleting a conversation removes its summary and message embeddings and leaves other conversations alone.
+- Show saved answers, bookmarks, and notes, and an estimate of OpenAI token use and cost.
 
-- PDF and DOCX extraction of headings, text, tables, and figures, with a location kept for each element. Figure crops are saved as PNG files.
-- Search units built from that extraction, including row groups for long tables.
-- Local embeddings with Sentence Transformers (`all-MiniLM-L6-v2`, 384 dimensions).
-- Hybrid retrieval: BM25 and dense search, combined with reciprocal rank fusion.
-- Evidence-grounded answers through the OpenAI Responses API. `gpt-6-luna` analyses code and follow-ups; `gpt-6.2-sol` writes the answer. Retrieval stays on this computer.
-- Citations for a page, section, table, or figure. An element ID is kept only when it was in the prompt. A missing location is dropped rather than guessed.
-- A FastAPI backend and a browser page for asking questions.
-- Upload of individual PDF and DOCX files, or a folder, into one shared knowledge base, with indexing in a background thread.
+Web ingestion, a Practice Lab, and project challenges are not part of this release.
 
 ## Architecture
 
 ```text
-PDF / DOCX under data/
+PDF / DOCX upload
         │
         ▼
-extraction          headings, text, tables, figure crops
+extraction          headings, text, tables, code, figure crops
         │
         ▼
-indexing            search units and MiniLM embeddings
+PostgreSQL 16       documents, chunks, conversations, usage
+pgvector            vector(384), HNSW cosine index
+MiniLM              sentence-transformers/all-MiniLM-L6-v2, local
         │
         ▼
-PostgreSQL         documents, chunks and embeddings (authoritative)
-.cache/models      MiniLM weights only
+retrieval           BM25 + cosine, reciprocal rank fusion
+conversation        recent turns, rolling summary, older turns in this chat only
         │
         ▼
-retrieval           hybrid ranking, top 10 by default
+OpenAI Responses    gpt-6-luna   analysis, follow-up rewriting, summaries
+                    gpt-6.2-sol  the answer
         │
         ▼
-answer              one model call, then citation checks
-        │
-        ▼
-browser or CLI      answer plus the citations that survived
+browser             citations, source panel, saved answers, usage
 ```
 
-Folder names under `data/` are only for organisation. Every PDF and DOCX file, including files in nested folders, belongs to the same index.
+PostgreSQL runs in Docker on `127.0.0.1:5433`. Homebrew Postgres already uses port 5432; this project does not use that port. The web app listens on `127.0.0.1:8000` only. There is no local generation model and no fallback to one.
 
-The running application stores documents, chunks and embeddings in PostgreSQL and loads MiniLM from `.cache/models/`. It does not read or write `.cache/index` or `.cache/extracted`. Those directories were the pre-PostgreSQL corpus (removed from this checkout). `python -m eventwise.indexing` can still build a file index in a directory you choose; that path is the legacy indexer and the eval harness, not the library the web app searches. `python -m eventwise.admin import-legacy` copies a saved file index into PostgreSQL when you still have one.
+`python -m eventwise.indexing` and `python -m eventwise.retrieval` can still build a file index in a directory you choose. That path is for tests and `import-legacy`. The running library does not read `.cache/index`.
 
-Indexing and retrieval do not call OpenAI. The model sees the question, any code you attach, a short conversation excerpt and the retrieved passages. Figure images, the original files and the embeddings stay on this computer. Response storage is off, and web search is not used.
+Details: `docs/ARCHITECTURE.md` and `docs/architecture/CONVERSATION-MEMORY.md`.
 
-```text
-eventwise-ai/
-├── eventwise/
-│   ├── extraction/          # PDF and DOCX parsing
-│   ├── indexing/            # Search units, embeddings, on-disk index
-│   ├── retrieval/           # BM25 + dense search
-│   ├── ingestion/           # Uploads and background index publishing
-│   ├── api/                 # FastAPI application
-│   ├── answer.py            # Grounded answers and citation checks
-│   ├── ask.py               # Command-line questions
-│   ├── models.py            # Shared document dataclasses
-│   └── config.py            # Index and retrieval settings
-├── frontend/                # Browser page served by the API
-├── eval/                    # Evaluation scripts; gold files stay local
-├── tests/                   # Offline tests
-├── analysis/                # Dataset inspection utility
-├── requirements.txt
-└── pytest.ini
-```
+## Install and run
 
-## Technology stack
-
-- Python 3.14, the version this project is developed and tested with
-- PyMuPDF and python-docx for extraction
-- rank-bm25, sentence-transformers, and PyTorch (CPU) for local search
-- The OpenAI Python SDK for grounded answering
-- python-dotenv for a local `.env` file
-- FastAPI, Uvicorn, and python-multipart for the local web application
-- A browser page in HTML, CSS, and JavaScript, with no frontend framework
-- pytest
-
-There is no account system, database, agent framework, or calculation tool.
-
-## Prerequisites
-
-- macOS or Linux
-- Python 3.14
-- A network connection for the first install and for the one-time MiniLM download
-- An OpenAI API key, only for asking questions
-- Enough disk space for the PyTorch install, the embedding model, and the extracted cache
-
-The commands below were checked on macOS. The same shell commands apply on Linux.
-
-## Local installation and configuration
-
-From a terminal:
+Prerequisites: Python 3.14, Docker, and an OpenAI API key.
 
 ```bash
-git clone https://github.com/archila99/eventwise-ai.git
-cd eventwise-ai
 python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install --upgrade pip
-python -m pip install -r requirements.txt
+.venv/bin/python -m pip install -r requirements.txt
 cp .env.example .env
+# put OPENAI_API_KEY in .env. Do not commit .env.
+scripts/setup.sh          # MiniLM download and database migration; needs the network once
+scripts/start.sh          # Docker database and the app
+scripts/health.sh         # database, schema, models, embeddings
 ```
 
-Open `.env` and set your OpenAI key. `.env.example` lists the model, reasoning, timeout and spending settings. The placeholders are:
+Open http://127.0.0.1:8000/. `scripts/stop.sh` stops the app and leaves the database volume in place. Migrations run on startup. The current schema is 5.
 
-```text
-LLM_PROVIDER=openai
-OPENAI_QUERY_MODEL=gpt-6-luna
-OPENAI_ANSWER_MODEL=gpt-6.2-sol
-OPENAI_API_KEY=your_api_key
-```
-
-`.env` is gitignored. Do not commit it. A key already set in the environment is left unchanged. The application reads `.env` from the project root when the process starts, so restart the server after changing the key. Indexing, retrieval, and the offline tests do not need the key.
-
-Download MiniLM once into `.cache/models/` with `scripts/setup.sh`. The web application loads that cache and does not download the model. Do not recreate `.cache/index` for the running app; the library is in PostgreSQL.
-
-```bash
-mkdir -p data
-# Copy your PDF and DOCX files into data/, including nested folders if you want them.
-.venv/bin/python -m eventwise.indexing data/
-```
-
-The first embedding run is the command that is allowed to download the model. Later runs, and the web application, load MiniLM from `.cache/models/` without downloading it. Run these commands from the project root so `.env` and `.cache/` resolve.
-
-## Running the application
-
-With the index already built:
-
-```bash
-.venv/bin/python -m eventwise.api
-```
-
-Open [http://127.0.0.1:8000/](http://127.0.0.1:8000/). The server listens on `127.0.0.1` only. Each question uses the same answer pipeline as the command line. The API key stays on the server.
-
-The command-line equivalent is:
+The same question from the terminal, saved as a conversation:
 
 ```bash
 .venv/bin/python -m eventwise.ask "your question"
+.venv/bin/python -m eventwise.ask "a follow-up" --conversation 12 --doc 77
 ```
 
-Options:
+`--doc` is a document id. `--json` prints the saved answer.
+
+Configuration lives in `.env`. See `.env.example`. The defaults are `gpt-6-luna` for analysis, rewriting, and summaries (reasoning `low`, 400 output tokens) and `gpt-6.2-sol` for answers (reasoning `medium`). A monthly estimate cap defaults to $10. Costs shown in the app are computed from those token prices. They are not the OpenAI billing balance.
+
+Maintenance:
 
 ```bash
-.venv/bin/python -m eventwise.ask "your question" -k 10 --doc "some-file.pdf" --no-vision --json --model gpt-5.4-mini
+.venv/bin/python -m eventwise.admin status
+.venv/bin/python -m eventwise.admin backup
+.venv/bin/python -m eventwise.admin verify
+.venv/bin/python -m eventwise.admin import path/to/book.pdf
 ```
 
-- `-k` is how many retrieved items are sent to the model. The default is 10.
-- `--doc` limits retrieval to documents whose id, name, or path matches. Repeat it to add another document.
-- `--no-vision` does not send figure images.
-- `--json` prints the answer, citations, warnings, and image ids.
-- `--model` overrides `gpt-5.4-mini`.
+`import-sqlite` copies `var/eventwise.db` into an empty PostgreSQL library and does not delete the file. `import-legacy` copies a saved file index. Both are recovery tools.
 
-The ask command sends the question and the retrieved passages to OpenAI. A question with code also sends that code. It does not send the book or figure images.
+## Tests
 
-These commands belong to the old file index. They write `.cache/extracted` or `.cache/index` only when you run them. The web app does not.
+Verified 29 November 2026 on this machine:
 
 ```bash
-.venv/bin/python -m eventwise.extraction data/ --out .cache/extracted
-.venv/bin/python -m eventwise.indexing data/ --rebuild
-.venv/bin/python -m eventwise.indexing data/ --prune
-.venv/bin/python -m eventwise.retrieval "your question" -k 10 --doc "some-file.pdf" --kind table --mode hybrid
+HF_HUB_OFFLINE=1 .venv/bin/python -m pytest -p no:cacheprovider -q
 ```
 
-`--rebuild` rewrites the embeddings. `--prune` drops indexed documents that are not under the paths you pass. `--mode` is `hybrid` (the default), `bm25`, or `dense`. Retrieval does not call OpenAI.
+236 passed, 25 skipped, about 27 seconds. Tests use a fake model and the `eventwise_test` database on port 5433. They do not call OpenAI and they do not touch the uploaded books. The browser test needs Playwright's Chromium (`playwright install chromium`).
 
-## Uploading documents and asking questions
+The 25 skips are gitignored competition files under `data/` (they assert exact cells and figure boxes from those documents) and empty parameter sets in the extraction tests when those files are absent.
 
-On the web page, use **Add files** or **Add folder**, then **Upload**. Selected files and their count are shown before the upload starts. Files are stored under `data/`, keeping the relative folder path the browser provides. The page does not show absolute server paths.
+## Where this came from
 
-The page shows:
+EventWise started as a competition entry for extracting and searching a private set of event documents (October 2026). Retrieval on that corpus, hybrid BM25 and MiniLM, reached Recall@10 of 100% / 97% / 100% on the priority, development, and held-out question sets (22 October 2026). A 20-question answer run on 25 October 2026 with `gpt-5.4-mini` scored 18 strict passes and a mean citation score of 0.917.
 
-- **Processing** while extraction and embedding run. The Ask button is disabled.
-- **Ready** when the new index has been checked and the running search is using it. The document list refreshes.
-- **Failed** when the update did not finish. If a previous index is still loaded, the message says those documents can still be searched, and Ask stays available. The failed update is not published. Files from that failed upload are removed so they do not block the next one. Documents that were already indexed stay on disk.
+The library then moved to PostgreSQL and pgvector, and answers moved from a local model to the OpenAI Responses API, because local generation was overheating the machine. The live checks after that move used two uploaded books and are recorded in `docs/testing/OPENAI.md` and `docs/architecture/CONVERSATION-MEMORY.md`. Those numbers are from this machine. They are not a score for a fresh clone.
 
-**All documents** searches the shared knowledge base. The document list uses the file path, because the same filename can exist in more than one folder. Choosing one row searches that document.
+`eval/run_qa_eval.py` still grades the competition questions, and the tests import that grader. Running it calls the paid API and needs `eval/qa_gold.json`, which is not in the repository.
 
-Limits:
+## Limits
 
-- Only `.pdf` and `.docx` files are accepted.
-- A file cannot replace one already stored at the same relative path.
-- 50 MB per file, and 200 MB per upload.
-- One indexing job at a time. A second upload while a job is running is rejected.
-
-To index files that are already in `data/` without using the browser, run `.venv/bin/python -m eventwise.indexing data/` again, then restart the web server so it loads the updated index. The browser upload path reloads the running retriever itself.
-
-## Testing and evaluation
-
-Offline tests, from the project root:
-
-```bash
-.venv/bin/python -m pytest -q
-```
-
-These tests use temporary directories and a fake model client. They do not call OpenAI. One test loads MiniLM from `.cache/models/` when that cache is present. The old corpus lookup skips when `.cache/index/manifest.json` is absent. A local run on 25 October 2026 passed 193 tests. That count is a unit and integration result. It is not a measure of answer accuracy.
-
-Two separate local benchmarks were run against the competition corpus. The corpus, the ground-truth files (`eval/qa_gold.json` and `eval/retrieval_gold.json`), and the reports under `eval/results/` are gitignored because the reports quote document text. A fresh clone does not contain them, so these numbers cannot be reproduced from the repository alone.
-
-Question answering, 25 October 2026, report `eval/results/qa_eval_20261025T115617Z.json`:
-
-- 20 questions, one request each, `gpt-5.4-mini`, reasoning effort `none`, hybrid retrieval, top 10, no automatic retries.
-- 18 strict passes and 2 reviews. Reviews are not counted as correct. Strict accuracy was 90%.
-- Mean citation score 0.917.
-- Passes by category: factual text 4/4, table 4/4, chart 4/4, calculation 3/3, unanswerable 2/2, cross-document 1/3. The two cross-document reviews are the items that were not passed.
-- An earlier run the same day, before later answer-pipeline changes, scored 13/20 (65%) with a mean citation score of 0.889.
-
-Retrieval only, 22 October 2026, with no model call. Hybrid Recall@10 was 100% on the 8 priority questions, 97% on the 16 development questions, and 100% on the 10 held-out questions. Development questions were used while tuning the ranking. One setting was changed after the first held-out run, so that set is no longer strictly unseen.
-
-To rerun retrieval scoring on a machine that already has the private gold file and the index:
-
-```bash
-.venv/bin/python eval/retrieval_eval.py
-```
-
-`eval/run_qa_eval.py` calls the paid API. Do not run it unless you intend to make those requests. `--dry-run` scores retrieval and prompt construction without calling the API, and it still needs `eval/qa_gold.json`.
-
-## Known limitations
-
-- This is a local competition MVP. It is not a production service. Answers can be wrong, incomplete, or abstain when the evidence is present.
-- There is no authentication. Anyone who can open the local page can upload files and ask questions. Uploaded documents are not isolated between users.
-- The web application does not download MiniLM. Build the index once with `python -m eventwise.indexing` so the model is cached before starting the server or uploading.
-- Extraction does not OCR scanned pages. A value that exists only inside a figure is available when that figure is one of the images attached to the question.
-- At most two images are sent. Tables without ruling lines can be missed. There is no arithmetic tool; the model sees a table as text.
-- DOCX citations use paragraph, block, table, row, and column locations. Those files have no page numbers.
-- Welsh text is retrieved mainly through BM25. The embedding model is multilingual only to the extent MiniLM supports it.
-- The answer is one model call. There is no chat history and no checker for contradictions across documents.
-- One processing job runs at a time. Live extraction is stored under `var/extracted/`, not `.cache/extracted`.
-- A `.docx` file is recognised by its suffix and a ZIP signature. A renamed ZIP can pass that check and then fail in the parser.
-
-## Future improvements
-
-- Let the first web upload download MiniLM when `.cache/models/` is empty.
-- Allow a stored file to be replaced, and queue more than one indexing job.
-- Add OCR for scanned pages and stronger detection for tables without ruling lines.
-- Improve retrieval for Welsh and other non-English text.
-- Add authentication and separate document collections if the application is used by more than one person.
-- Keep a short conversation history without weakening the citation checks.
+- There is no login. Anyone who can open the page can upload files and ask questions. The server binds to loopback.
+- Web pages, a Practice Lab, and project challenges are not implemented.
+- Extraction does not OCR scanned pages.
+- Only the retrieved passages are sent. Figure images stay on this computer.
+- Welsh and other non-English text is retrieved mainly through BM25.
+- One document is processed at a time.
+- A conversation summary is memory, not a source. A single huge snippet can exceed the conversation token budget; book passages are what shrink.
+- `List.copyOf` and other APIs that are not in the uploaded books are answered as general knowledge and are not given a citation.

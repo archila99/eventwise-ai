@@ -16,7 +16,7 @@
 ## 4. Pre-PostgreSQL cache left on disk
 
 - Inspection: `.cache` was 230 MB. `.cache/models` is 87 MB of `all-MiniLM-L6-v2` and is what `SentenceTransformerEmbedder` loads. `.cache/index` was a 17 MB file index of 75 competition documents, updated 2026-10-25, with no Designing Data-Intensive Applications entry. `.cache/index-previous` was 16 MB. `.cache/extracted` was 107 MB of that corpus. The rest was scratch scripts, a smoke directory, `synthetic.pdf` and three PNGs.
-- The web app, `eventwise.ask`, and library search read embeddings from PostgreSQL and extracted files from `var/extracted`. They do not open `.cache/index`. `eventwise/ingestion/` is not in the tree. `IndexStore` is still used by tests, `import-legacy`, and `eval/retrieval_eval.py`.
+- The web app, `eventwise.ask`, and library search read embeddings from PostgreSQL and extracted files from `var/extracted`. They do not open `.cache/index`. `eventwise/ingestion/` is not in the tree. `IndexStore` is still used by tests and `import-legacy`. The file-index scorer was removed.
 - Fix: deleted the obsolete trees and scratch files. Kept `.cache/models`. `.gitignore` already ignores `.cache/`; the comment now says the model cache is required.
 - Verification: 193 passed, 26 skipped. Document 77 stayed ready (613 pages, 6,065 embeddings). A cited answer still came back. `var/eventwise.db` mtime and size were unchanged (`1795969147`, 36,974,592 bytes). After the request, `.cache` contained only `models`.
 

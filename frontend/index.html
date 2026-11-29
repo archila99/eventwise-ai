@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
+  <a class="skip" href="#messages">Skip to conversation</a>
   <header class="topbar">
     <span class="brand">EventWise</span>
     <nav aria-label="Main">
@@ -16,18 +17,23 @@
       <a href="#/learning" data-view="learning">Learning</a>
       <a href="#/settings" data-view="settings">Settings</a>
     </nav>
-    <span id="health" class="health" role="status" title="Local services"></span>
+    <div class="top-tools">
+      <button id="theme-toggle" type="button" class="ghost" aria-pressed="false">Dark</button>
+      <span id="health" class="health" role="status" title="Local services"></span>
+    </div>
   </header>
 
   <!-- Chat -->
   <section id="view-chat" class="view chat" hidden>
-    <aside class="sidebar" aria-label="Conversations">
+    <button id="nav-backdrop" type="button" class="nav-backdrop" aria-label="Close conversations"></button>
+    <aside id="sidebar" class="sidebar" aria-label="Conversations">
       <button id="new-chat" type="button" class="wide">New conversation</button>
       <input id="chat-search" type="search" placeholder="Search conversations" aria-label="Search conversations">
       <ul id="chat-list" class="chat-list"></ul>
     </aside>
     <div class="chat-main">
       <div class="chat-head">
+        <button id="sidebar-toggle" type="button" class="ghost icon" aria-expanded="true" aria-controls="sidebar" aria-label="Hide conversations">☰</button>
         <h1 id="chat-title">New conversation</h1>
         <div class="chat-actions">
           <button id="rename-chat" type="button" class="ghost" hidden>Rename</button>
@@ -36,9 +42,11 @@
       </div>
       <div id="messages" class="messages" aria-live="polite"></div>
       <form id="composer" class="composer">
+        <button id="jump-latest" type="button" class="ghost jump" hidden>Latest</button>
         <div class="scope">
-          <label for="scope">Search in</label>
+          <label for="scope">Library</label>
           <select id="scope"></select>
+          <input id="scope-filter" type="search" placeholder="Filter books" aria-label="Filter the library list">
           <label for="kind">Content</label>
           <select id="kind">
             <option value="">Everything</option>
@@ -133,6 +141,7 @@
       <div class="card"><h2>OpenAI</h2><dl id="llm-status"></dl>
         <p class="muted">A question, any code you attach, recent conversation context and the retrieved passages are sent to OpenAI. Uploaded books, embeddings and the full conversation stay on this computer. Response storage is off. Web search is not used.</p></div>
       <div class="card"><h2>Estimated usage</h2><dl id="usage-status"></dl>
+        <div id="usage-board" class="usage-board"></div>
         <p class="muted">These amounts use the configured token prices. They are not your OpenAI billing balance.</p></div>
       <div class="card"><h2>Database</h2><dl id="db-status"></dl></div>
       <div class="card"><h2>Embeddings and processing</h2><dl id="emb-status"></dl></div>
@@ -150,9 +159,11 @@
       <label>Keyword (BM25) weight <input name="bm25_weight" type="number" step="0.1"></label>
       <label>Semantic (vector) weight <input name="dense_weight" type="number" step="0.1"></label>
       <h2>Conversation</h2>
-      <label>Previous turns sent with a follow-up <input name="history_turns" type="number"></label>
+      <label>Recent exchanges kept in full <input name="history_turns" type="number"></label>
+      <label>Conversation context budget (tokens) <input name="context_token_budget" type="number" step="100"></label>
+      <label>Turns added to the summary at a time <input name="summary_batch_turns" type="number"></label>
       <label class="check"><input name="condense_followups" type="checkbox"> Rewrite follow-up questions before searching</label>
-      <p class="muted">Figure images stay on this computer and are not sent to OpenAI. Reasoning models ignore the temperature setting.</p>
+      <p class="muted">Five exchanges are about ten messages. Older messages stay stored and are searched when a later question needs them. Figure images stay on this computer and are not sent to OpenAI. Reasoning models ignore the temperature setting.</p>
       <div class="row"><button type="submit">Save settings</button><span id="settings-msg" class="status" role="status"></span></div>
     </form>
   </section>
@@ -170,6 +181,15 @@
     <div id="viewer-body" class="viewer-body"></div>
   </aside>
 
+  <dialog id="confirm">
+    <form method="dialog">
+      <p id="confirm-text"></p>
+      <div class="row">
+        <button value="cancel" class="ghost" type="submit">Cancel</button>
+        <button id="confirm-ok" value="ok" class="danger" type="submit">Delete</button>
+      </div>
+    </form>
+  </dialog>
   <div id="toast" class="toast" role="status" hidden></div>
   <script src="/static/vendor/highlight.min.js"></script>
   <script type="module" src="/static/app.js"></script>

@@ -158,15 +158,20 @@ def _usage_parts(usage: Any) -> tuple[int, int, int, int, int]:
 
 
 def _text_of(response: Any) -> str:
+    """Visible answer text. Reasoning items are not part of the answer."""
+    chunks: list[str] = []
     for item in _event_get(response, "output") or []:
-        content = _event_get(item, "content") or []
-        for part in content:
-            if _event_get(part, "type") == "refusal" or _event_get(item, "type") == "refusal":
-                raise LLMError("refused", "The model declined to answer this question.", 502)
         if _event_get(item, "type") == "refusal":
             raise LLMError("refused", "The model declined to answer this question.", 502)
+        for part in _event_get(item, "content") or []:
+            if _event_get(part, "type") == "refusal":
+                raise LLMError("refused", "The model declined to answer this question.", 502)
+            if _event_get(part, "type") in ("output_text", "text"):
+                piece = _event_get(part, "text") or ""
+                if piece:
+                    chunks.append(str(piece))
     text = _event_get(response, "output_text") or ""
-    return str(text)
+    return str(text) if str(text).strip() else "".join(chunks)
 
 
 def _done_reason(response: Any) -> str:

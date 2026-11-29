@@ -9,8 +9,8 @@ from eventwise.chat import ChatService
 from eventwise.db.repositories import ConversationRepository, DocumentRepository
 from eventwise.library.search import LibraryIndex, SearchFilters
 from eventwise.library.service import LibraryService
-from eventwise.llm import LLMUnavailable
-from eventwise.rag import Evidence, code_claim_warnings, finalize, strip_markers
+from eventwise.llm import LLMResult, LLMUnavailable
+from eventwise.rag import Evidence, RagPipeline, RuntimeConfig, code_claim_warnings, finalize, strip_markers
 from tests.platform_helpers import FakeEmbedder, FakeProvider, make_db, make_settings
 from tests.test_code_extraction import make_code_pdf
 
@@ -113,6 +113,22 @@ def test_ask_persists_answer_with_citations(chat_env):
     stored = convs.get(cid)
     assert [m["role"] for m in stored["messages"]] == ["user", "assistant"]
     assert stored["messages"][1]["citations"][0]["passage"]
+
+
+def test_follow_up_rewrite_uses_the_query_token_budget():
+    class Recorder:
+        def chat(self, messages, options=None):
+            self.options = options
+            return LLMResult(content="fibonacci time complexity", model="gpt-6-luna", prompt_tokens=1,
+                             completion_tokens=4, done_reason="stop", timings_ms={})
+
+    recorder = Recorder()
+    cfg = RuntimeConfig(llm_model="gpt-6.2-sol", query_max_tokens=400, query_reasoning="low")
+    query, warning = RagPipeline(None).condense(
+        "Why is it slow?", [{"question": "What does fib do?", "answer": "It recurses [S1].\nSTATUS: sufficient"}],
+        recorder, cfg)
+    assert warning is None and query == "fibonacci time complexity"
+    assert recorder.options.max_tokens == 400 and recorder.options.reasoning_effort == "low"
 
 
 def test_follow_up_uses_history_and_condensed_query(chat_env):
