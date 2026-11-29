@@ -68,8 +68,9 @@ async function refreshHealth() {
     const hl = await api("/api/health");
     let text = `${hl.llm.model}`;
     let cls = "ok";
-    if (!hl.llm.reachable) { text = "Ollama is not running"; cls = "bad"; }
-    else if (!hl.llm.model_available) { text = `Model ${hl.llm.model} not installed`; cls = "bad"; }
+    if (hl.llm.key_set === false) { text = "OpenAI API key is not set"; cls = "bad"; }
+    else if (!hl.llm.reachable) { text = hl.llm.error || "OpenAI is not reachable"; cls = "bad"; }
+    else if (!hl.llm.model_available) { text = `Model ${hl.llm.model} is not available`; cls = "bad"; }
     else if (hl.embedder.error) { text = "Embedding model failed to load"; cls = "bad"; }
     if (hl.database.processing) text += ` · processing ${hl.database.processing}`;
     el.textContent = text;
@@ -151,7 +152,7 @@ function renderConversation() {
   if (!conv || !conv.messages.length) {
     box.append(h("div", { class: "empty-chat" },
       h("h2", { text: "Ask your library" }),
-      h("p", { text: "Questions are answered by the local model from the PDF and DOCX files in your library. Every statement taken from a source carries a citation you can open." })));
+      h("p", { text: "Questions are answered from the PDF and DOCX files in your library. The question, any code you attach, recent context and the retrieved passages are sent to OpenAI. The books stay on this computer. Every statement taken from a source carries a citation you can open." })));
     return;
   }
   const lastAnswer = [...conv.messages].reverse().find((m) => m.role === "assistant");
@@ -161,6 +162,7 @@ function renderConversation() {
     else box.append(answerNode(m, { last: m.id === lastAnswer?.id, question: byId[m.reply_to_id] }));
   }
   box.scrollTop = box.scrollHeight;
+  if (conv && !state.streaming) showUsage(conv.id);
 }
 
 function userNode(m) {
@@ -205,6 +207,8 @@ function answerNode(m, { last = false, question = null } = {}) {
     footer.append(h("span", { class: `badge ${cls}`, text: label }));
   }
   if (m.model) footer.append(h("span", { class: "muted small", text: m.model }));
+  const cost = m.metadata && m.metadata.estimated_cost_usd;
+  if (cost != null) footer.append(h("span", { class: "muted small", title: "Estimated from configured token prices, not the OpenAI balance.", text: `est. $${Number(cost).toFixed(4)}` }));
   const warnings = (m.metadata && m.metadata.warnings) || [];
   if (m.citations?.length) {
     node.append(h("ol", { class: "sources" }, m.citations.map(sourceCard)));
@@ -664,15 +668,33 @@ function noteNode(n) {
 }
 
 // ================================================================ settings
+function money(value) {
+  return value == null ? "—" : `$${Number(value).toFixed(4)}`;
+}
+
+async function showUsage(conversationId) {
+  try {
+    const u = await api(`/api/usage${conversationId ? `?conversation_id=${conversationId}` : ""}`);
+    const line = `This conversation ${money(u.conversation_cost_usd)} · this month ${money(u.month_cost_usd)}${u.month_limit_usd ? ` of $${Number(u.month_limit_usd).toFixed(2)}` : ""} (estimate, not the OpenAI balance)`;
+    if (!state.streaming && state.conversation && state.conversation.id === conversationId) $("chat-status").textContent = line;
+    return u;
+  } catch (err) {
+    return null;
+  }
+}
+
 async function loadSettings() {
-  const [hl, settings, models] = await Promise.all([
+  const [hl, settings, models, usage] = await Promise.all([
     refreshHealth(), api("/api/settings").catch(fail), api("/api/models").catch(() => ({ models: [], current: null })),
+    api("/api/usage").catch(() => null),
   ]);
   const dl = (id, rows) => $(id).replaceChildren(...rows.filter(Boolean).flatMap(([k, v]) => [h("dt", { text: k }), h("dd", { text: v ?? "—" })]));
   if (hl) {
-    dl("llm-status", [["Ollama", hl.llm.reachable ? `running (version ${hl.llm.version})` : `not reachable: ${hl.llm.error || ""}`],
-      ["Address", hl.llm.base_url], ["Model", hl.llm.model], ["Installed", hl.llm.model_available ? "yes" : `no — run: ollama pull ${hl.llm.model}`],
-      ["Capabilities", (hl.llm.capabilities || []).join(", ")], ["Offline mode", hl.offline ? "on (only local endpoints allowed)" : "off"]]);
+    dl("llm-status", [["Provider", hl.llm.provider || "openai"],
+      ["API key", hl.llm.key_set === false ? "not set" : "set (not shown)"],
+      ["Query model", hl.llm.query_model || "—"], ["Answer model", hl.llm.model],
+      ["Status", hl.llm.reachable ? "configured" : (hl.llm.error || "not configured")],
+      ["Response storage", hl.llm.storage || "disabled"]]);
     const d = hl.database;
     dl("db-status", [["Status", d.ok ? "ok" : `error: ${d.error}`], ["Server", d.url], ["Size", d.size_mb != null ? `${d.size_mb} MB` : null],
       ["Schema version", d.schema_version != null ? `${d.schema_version} of ${d.latest_schema}` : null],
@@ -683,23 +705,16 @@ async function loadSettings() {
       ["Processing", hl.processing.current_version_id ? `version ${hl.processing.current_version_id}, ${hl.processing.queue} waiting` : `idle, ${hl.processing.queue} waiting`],
       ["Extractor", hl.extractor_version]]);
   }
+  if (usage) {
+    dl("usage-status", [["This month", `${money(usage.month_cost_usd)} across ${usage.month_calls} successful calls`],
+      ["Monthly limit", usage.month_limit_usd ? `$${Number(usage.month_limit_usd).toFixed(2)}` : "not set"],
+      ["Note", usage.disclaimer]]);
+  }
   if (!settings) return;
   const form = $("settings-form");
   const r = settings.runtime;
-  const sel = $("model-select");
-  const names = models.models.map((m) => m.name);
-  if (!names.includes(r.llm_model)) names.unshift(r.llm_model);
-  sel.replaceChildren(...names.map((n) => {
-    const m = models.models.find((x) => x.name === n);
-    return h("option", { value: n, text: m ? `${n}${m.parameter_size ? ` (${m.parameter_size}, ${m.quantization || ""})` : ""}` : `${n} (not installed)` });
-  }));
-  sel.value = r.llm_model;
-  const showCaps = () => {
-    const m = models.models.find((x) => x.name === sel.value);
-    $("model-caps").textContent = m ? `Capabilities: ${m.capabilities.join(", ") || "unknown"}${m.capabilities.includes("vision") ? "" : " · figure images are not sent to this model"}` : "This model is not installed in Ollama.";
-  };
-  sel.onchange = showCaps;
-  showCaps();
+  const queryName = (models && models.query_model) || r.query_model;
+  $("model-caps").textContent = `Code analysis and follow-up rewriting use ${queryName}. Answers use ${r.llm_model}. Figure images are not sent.`;
   for (const [k, v] of Object.entries(r)) {
     const input = form.elements[k];
     if (!input || k === "llm_model") continue;

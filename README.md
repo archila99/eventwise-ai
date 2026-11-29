@@ -14,7 +14,7 @@ The source material mixes prose, tables, and figures, sometimes across many file
 - Search units built from that extraction, including row groups for long tables.
 - Local embeddings with Sentence Transformers (`all-MiniLM-L6-v2`, 384 dimensions).
 - Hybrid retrieval: BM25 and dense search, combined with reciprocal rank fusion.
-- Evidence-grounded answers through the OpenAI API (`gpt-5.4-mini`, reasoning effort `none`).
+- Evidence-grounded answers through the OpenAI Responses API. `gpt-6-luna` analyses code and follow-ups; `gpt-6.2-sol` writes the answer. Retrieval stays on this computer.
 - Citations for a page, section, table, or figure. An element ID is kept only when it was in the prompt. A missing location is dropped rather than guessed.
 - A FastAPI backend and a browser page for asking questions.
 - Upload of individual PDF and DOCX files, or a folder, into one shared knowledge base, with indexing in a background thread.
@@ -48,7 +48,7 @@ Folder names under `data/` are only for organisation. Every PDF and DOCX file, i
 
 The running application stores documents, chunks and embeddings in PostgreSQL and loads MiniLM from `.cache/models/`. It does not read or write `.cache/index` or `.cache/extracted`. Those directories were the pre-PostgreSQL corpus (removed from this checkout). `python -m eventwise.indexing` can still build a file index in a directory you choose; that path is the legacy indexer and the eval harness, not the library the web app searches. `python -m eventwise.admin import-legacy` copies a saved file index into PostgreSQL when you still have one.
 
-Indexing and retrieval do not call OpenAI. The model sees the retrieved excerpts and, when a figure needs to be read, at most two images.
+Indexing and retrieval do not call OpenAI. The model sees the question, any code you attach, a short conversation excerpt and the retrieved passages. Figure images, the original files and the embeddings stay on this computer. Response storage is off, and web search is not used.
 
 ```text
 eventwise-ai/
@@ -107,10 +107,13 @@ python -m pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Open `.env` and replace `your_api_key_here` with your OpenAI key. The file contains one setting:
+Open `.env` and set your OpenAI key. `.env.example` lists the model, reasoning, timeout and spending settings. The placeholders are:
 
 ```text
-OPENAI_API_KEY=your_api_key_here
+LLM_PROVIDER=openai
+OPENAI_QUERY_MODEL=gpt-6-luna
+OPENAI_ANSWER_MODEL=gpt-6.2-sol
+OPENAI_API_KEY=your_api_key
 ```
 
 `.env` is gitignored. Do not commit it. A key already set in the environment is left unchanged. The application reads `.env` from the project root when the process starts, so restart the server after changing the key. Indexing, retrieval, and the offline tests do not need the key.
@@ -153,7 +156,7 @@ Options:
 - `--json` prints the answer, citations, warnings, and image ids.
 - `--model` overrides `gpt-5.4-mini`.
 
-The ask command sends document text, and sometimes figure images, to OpenAI. It makes one request and does not retry.
+The ask command sends the question and the retrieved passages to OpenAI. A question with code also sends that code. It does not send the book or figure images.
 
 These commands belong to the old file index. They write `.cache/extracted` or `.cache/index` only when you run them. The web app does not.
 

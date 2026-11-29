@@ -258,8 +258,10 @@ def test_empty_library_still_answers_but_insufficient(tmp_path):
 
 def test_runtime_settings_validation(chat_env):
     _, _, service, _ = chat_env
-    cfg = service.update_runtime({"top_k": 5, "llm_model": "llama3:latest"})
-    assert cfg.top_k == 5 and cfg.llm_model == "llama3:latest"
+    cfg = service.update_runtime({"top_k": 5, "llm_model": "gpt-6.2-sol"})
+    assert cfg.top_k == 5 and cfg.llm_model == "gpt-6.2-sol"
+    with pytest.raises(ValueError):
+        service.update_runtime({"llm_model": "llama3:latest"})
     with pytest.raises(ValueError):
         service.update_runtime({"top_k": 0})
     with pytest.raises(ValueError):

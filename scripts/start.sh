@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Start EventWise in the background (http://127.0.0.1:8000). Works offline.
+# Start EventWise in the background (http://127.0.0.1:8000).
+# Starts the local database only. Answers use the OpenAI API.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -10,15 +11,6 @@ mkdir -p var/logs
 if [ -f "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then
   echo "EventWise is already running (pid $(cat "$PIDFILE")) at http://127.0.0.1:$PORT"
   exit 0
-fi
-
-if ! curl -fsS --max-time 3 http://127.0.0.1:11434/api/version >/dev/null; then
-  echo "Ollama is not running; starting it…"
-  brew services start ollama >/dev/null 2>&1 || (nohup ollama serve >/dev/null 2>&1 &)
-  for _ in $(seq 1 20); do
-    curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null && break
-    sleep 1
-  done
 fi
 
 if command -v docker >/dev/null; then

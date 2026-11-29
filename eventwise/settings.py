@@ -55,17 +55,34 @@ class Settings:
     model_cache_dir: Path = PROJECT_ROOT / ".cache" / "models"
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
 
-    llm_provider: str = "ollama"  # ollama | openai_compatible
-    llm_base_url: str = "http://127.0.0.1:11434"
-    llm_model: str = "qwen3.5:9b-q4_K_M"
+    llm_provider: str = "openai"
+    llm_base_url: str = "https://api.openai.com/v1"  # unused: the SDK talks to the official API
+    llm_model: str = "gpt-6.2-sol"  # answers
+    query_model: str = "gpt-6-luna"  # analysis, rewriting, search queries
     llm_api_key: str = ""
     llm_timeout_s: float = 300.0
-    llm_connect_timeout_s: float = 5.0
+    llm_connect_timeout_s: float = 10.0
     llm_num_ctx: int = 16384
     llm_max_output_tokens: int = 1200
+    query_max_tokens: int = 400
+    query_reasoning: str = "low"
+    answer_reasoning: str = "medium"
     llm_temperature: float = 0.2
-    llm_keep_alive: str = "30m"
-    offline: bool = True  # refuse non-local LLM endpoints and model downloads
+    llm_keep_alive: str = "30m"  # unused; kept so older environment files still parse
+    openai_max_retries: int = 2
+    openai_store: bool = False
+    monthly_limit_usd: float = 10.0  # 0 disables the application cap
+    max_input_tokens: int = 24000
+    # USD per million tokens. Standard short-context rates, 29 Nov 2026.
+    price_luna_input: float = 0.10
+    price_luna_cached: float = 0.01
+    price_luna_cache_write: float = 0.125
+    price_luna_output: float = 0.50
+    price_sol_input: float = 2.00
+    price_sol_cached: float = 0.10
+    price_sol_cache_write: float = 2.50
+    price_sol_output: float = 10.00
+    offline: bool = True  # refuse a remote database and embedding downloads; OpenAI is the one remote call
 
     host: str = "127.0.0.1"
     port: int = 8000
@@ -99,17 +116,17 @@ class Settings:
         return replace(self, **values)
 
     def validate(self) -> None:
-        if self.llm_provider not in ("ollama", "openai_compatible"):
-            raise ValueError(f"EVENTWISE_LLM_PROVIDER must be 'ollama' or 'openai_compatible', got {self.llm_provider!r}")
-        if self.offline and not is_local_url(self.database_url):
-            raise ValueError("Offline mode allows only a local database. Set EVENTWISE_OFFLINE=false to allow a remote one.")
-        if self.offline and not is_local_url(self.llm_base_url):
+        if self.llm_provider != "openai":
             raise ValueError(
-                f"Offline mode allows only local LLM endpoints; {self.llm_base_url} is not local. "
-                "Set EVENTWISE_OFFLINE=false to allow it explicitly."
+                f"LLM_PROVIDER must be 'openai' (got {self.llm_provider!r}). "
+                "EventWise does not call a local model."
             )
+        if self.offline and not is_local_url(self.database_url):
+            raise ValueError("The database must be local. Set EVENTWISE_OFFLINE=false to allow a remote one.")
         if self.host not in LOCAL_HOSTS:
             raise ValueError("EVENTWISE_HOST must be a loopback address (127.0.0.1, localhost or ::1).")
+        if self.monthly_limit_usd < 0:
+            raise ValueError("OPENAI_MONTHLY_LIMIT_USD cannot be negative. Use 0 to disable the cap.")
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None, load_dotenv: bool = True) -> "Settings":
@@ -125,15 +142,24 @@ class Settings:
             database_url=g("EVENTWISE_DATABASE_URL") or d.database_url,
             model_cache_dir=_path(g("EVENTWISE_MODEL_CACHE"), d.model_cache_dir),
             embedding_model=g("EVENTWISE_EMBEDDING_MODEL") or d.embedding_model,
-            llm_provider=(g("EVENTWISE_LLM_PROVIDER") or d.llm_provider).strip().lower(),
+            llm_provider=(g("LLM_PROVIDER") or g("EVENTWISE_LLM_PROVIDER") or d.llm_provider).strip().lower(),
             llm_base_url=(g("EVENTWISE_LLM_BASE_URL") or d.llm_base_url).rstrip("/"),
-            llm_model=g("EVENTWISE_LLM_MODEL") or d.llm_model,
-            llm_api_key=g("EVENTWISE_LLM_API_KEY") or "",
-            llm_timeout_s=float(g("EVENTWISE_LLM_TIMEOUT") or d.llm_timeout_s),
+            llm_model=g("OPENAI_ANSWER_MODEL") or g("EVENTWISE_LLM_MODEL") or d.llm_model,
+            query_model=g("OPENAI_QUERY_MODEL") or g("EVENTWISE_QUERY_MODEL") or d.query_model,
+            llm_api_key=g("OPENAI_API_KEY") or g("EVENTWISE_LLM_API_KEY") or "",
+            llm_timeout_s=float(g("OPENAI_TIMEOUT") or g("EVENTWISE_LLM_TIMEOUT") or d.llm_timeout_s),
             llm_num_ctx=int(g("EVENTWISE_LLM_NUM_CTX") or d.llm_num_ctx),
-            llm_max_output_tokens=int(g("EVENTWISE_LLM_MAX_TOKENS") or d.llm_max_output_tokens),
+            llm_max_output_tokens=int(g("OPENAI_ANSWER_MAX_TOKENS") or g("EVENTWISE_LLM_MAX_TOKENS")
+                                      or d.llm_max_output_tokens),
+            query_max_tokens=int(g("OPENAI_QUERY_MAX_TOKENS") or d.query_max_tokens),
+            query_reasoning=(g("OPENAI_QUERY_REASONING") or d.query_reasoning).strip().lower(),
+            answer_reasoning=(g("OPENAI_ANSWER_REASONING") or d.answer_reasoning).strip().lower(),
             llm_temperature=float(g("EVENTWISE_LLM_TEMPERATURE") or d.llm_temperature),
             llm_keep_alive=g("EVENTWISE_LLM_KEEP_ALIVE") or d.llm_keep_alive,
+            openai_max_retries=int(g("OPENAI_MAX_RETRIES") or d.openai_max_retries),
+            openai_store=_bool(g("OPENAI_STORE_RESPONSES"), d.openai_store),
+            monthly_limit_usd=float(g("OPENAI_MONTHLY_LIMIT_USD") or d.monthly_limit_usd),
+            max_input_tokens=int(g("OPENAI_MAX_INPUT_TOKENS") or d.max_input_tokens),
             offline=_bool(g("EVENTWISE_OFFLINE"), d.offline),
             host=g("EVENTWISE_HOST") or d.host,
             port=int(g("EVENTWISE_PORT") or d.port),

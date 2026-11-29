@@ -8,11 +8,10 @@ sentence-transformers==6.2.0
 torch==2.14.1
 transformers==5.20.2
 rank-bm25==0.2.2
-# Local generation: Ollama is called over HTTP with httpx (below).
-# openai is used only as a client for OpenAI-compatible *local* servers and by eval/run_qa_eval.py.
+# Answers use the official OpenAI Python SDK (Responses API). Embeddings stay local.
 openai==3.37.0
 python-dotenv==1.2.4
-# PostgreSQL + pgvector (Docker Compose). Ollama stays native.
+# PostgreSQL + pgvector (Docker Compose). Generation is remote; retrieval is local.
 psycopg[binary]==3.3.9
 pgvector==0.5.1
 # Local web application

@@ -25,9 +25,10 @@ _INSERT_TABLE = re.compile(r"^\s*INSERT\s+INTO\s+(\w+)", re.IGNORECASE)
 _ID_TABLES = frozenset({
     "documents", "document_versions", "sections", "elements", "chunks", "tags",
     "conversations", "messages", "citations", "saved_answers", "bookmarks", "notes",
+    "api_usage",
 })
 _DATA_TABLES = (
-    "citations", "saved_answers", "bookmarks", "notes", "messages", "conversations",
+    "api_usage", "citations", "saved_answers", "bookmarks", "notes", "messages", "conversations",
     "embeddings", "chunks", "elements", "sections", "pages", "document_tags", "tags",
     "app_settings", "documents", "document_versions", "library_state",
 )

@@ -1,15 +1,12 @@
-"""Thin generation-model provider layer.
+"""Generation through the OpenAI Responses API.
 
-``OllamaProvider`` talks to Ollama's native API (``/api/chat``), which allows the
-context window (``num_ctx``), thinking mode and keep-alive to be set per request.
-``OpenAICompatibleProvider`` covers other local OpenAI-style servers. Both expose
-the same small interface, so the RAG pipeline does not depend on one model or
-server. Embeddings are produced elsewhere (``indexing.embeddings``).
+Embeddings stay local. This module never calls Ollama and never falls back to a
+local model. Retrieved passages and submitted code are sent as untrusted text.
+Response storage is off, and no OpenAI tools (including web search) are enabled.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from dataclasses import dataclass, field
@@ -20,6 +17,10 @@ import httpx
 from .settings import Settings
 
 log = logging.getLogger(__name__)
+
+_EFFORTS = frozenset({"none", "low", "medium", "high", "xhigh", "max"})
+# gpt-6.2-sol rejects reasoning effort "none" (verified 29 Nov 2026).
+_REJECTS_NONE = ("gpt-6.2-sol",)
 
 
 class LLMError(RuntimeError):
@@ -32,22 +33,31 @@ class LLMError(RuntimeError):
 
 
 class LLMUnavailable(LLMError):
-    def __init__(self, message: str):
-        super().__init__(message, "The local AI service (Ollama) is not reachable. Start it with "
-                                  "'brew services start ollama' and try again.", 503)
+    def __init__(self, message: str, user_message: str | None = None):
+        super().__init__(message, user_message or "OpenAI could not be reached. Check the network and try again.", 503)
 
 
 class LLMModelMissing(LLMError):
     def __init__(self, model: str):
-        super().__init__(f"model {model!r} is not installed",
-                         f"The model '{model}' is not installed in Ollama. Run: ollama pull {model}", 503)
+        super().__init__(f"model {model!r} is not available",
+                         f"The model '{model}' is not available on this OpenAI account.", 404)
+
+
+class SpendingLimit(LLMError):
+    def __init__(self, spent: float, limit: float):
+        super().__init__(
+            f"monthly estimated limit {limit:.2f} reached ({spent:.4f} already reserved or spent)",
+            "This month's estimated spending limit has been reached, so the question was not sent. "
+            "The figure is an application estimate, not your OpenAI balance.",
+            402,
+        )
 
 
 @dataclass
 class ChatMessage:
     role: str  # system | user | assistant
     content: str
-    images: list[str] = field(default_factory=list)  # base64 PNG/JPEG, vision models only
+    images: list[str] = field(default_factory=list)  # ignored: figures are not sent to OpenAI
 
 
 @dataclass
@@ -55,7 +65,9 @@ class GenerationOptions:
     num_ctx: int = 16384
     max_tokens: int = 1200
     temperature: float = 0.2
-    json_schema: dict[str, Any] | None = None  # constrain output (Ollama structured outputs)
+    json_schema: dict[str, Any] | None = None
+    reasoning_effort: str | None = None
+    operation: str = "answer"
 
 
 @dataclass
@@ -66,11 +78,16 @@ class LLMResult:
     completion_tokens: int | None = None
     done_reason: str | None = None
     timings_ms: dict[str, float] = field(default_factory=dict)
+    cached_input_tokens: int | None = None
+    cache_write_tokens: int | None = None
+    reasoning_tokens: int | None = None
+    operation: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {"model": self.model, "prompt_tokens": self.prompt_tokens,
                 "completion_tokens": self.completion_tokens, "done_reason": self.done_reason,
-                "timings_ms": self.timings_ms}
+                "cached_input_tokens": self.cached_input_tokens,
+                "reasoning_tokens": self.reasoning_tokens, "timings_ms": self.timings_ms}
 
 
 class LLMProvider(Protocol):
@@ -90,229 +107,289 @@ class LLMProvider(Protocol):
                     model: str | None = None) -> Iterator[str | LLMResult]: ...
 
 
-def _ns_to_ms(value: Any) -> float | None:
-    return round(value / 1e6, 1) if isinstance(value, (int, float)) else None
+def _event_type(event: Any) -> str:
+    if isinstance(event, dict):
+        return str(event.get("type") or "")
+    return str(getattr(event, "type", "") or "")
 
 
-class OllamaProvider:
-    name = "ollama"
+def _event_get(event: Any, name: str) -> Any:
+    if isinstance(event, dict):
+        return event.get(name)
+    return getattr(event, name, None)
 
-    def __init__(self, base_url: str, model: str, timeout_s: float = 300.0, connect_timeout_s: float = 5.0,
-                 keep_alive: str = "30m", transport: httpx.BaseTransport | None = None):
-        self.base_url = base_url.rstrip("/")
+
+def _split(messages: list[ChatMessage]) -> tuple[str, list[dict[str, str]]]:
+    """System text becomes instructions. User and assistant text stays data. Images are dropped."""
+    instructions: list[str] = []
+    items: list[dict[str, str]] = []
+    for message in messages:
+        text = message.content or ""
+        if message.role == "system":
+            if text:
+                instructions.append(text)
+            continue
+        role = message.role if message.role in ("user", "assistant") else "user"
+        items.append({"role": role, "content": text})
+    return "\n\n".join(instructions), items
+
+
+def _usage_parts(usage: Any) -> tuple[int, int, int, int, int]:
+    """Return input, cached input, cache writes, output, reasoning.
+
+    ``output`` already includes ``reasoning``. ``cached`` and cache writes are
+    subsets of ``input`` and must be priced separately, not added again.
+    """
+    if usage is None:
+        return 0, 0, 0, 0, 0
+    if isinstance(usage, dict):
+        details = usage.get("input_tokens_details") or {}
+        out_details = usage.get("output_tokens_details") or {}
+        return (int(usage.get("input_tokens") or 0), int(details.get("cached_tokens") or 0),
+                int(details.get("cache_write_tokens") or 0), int(usage.get("output_tokens") or 0),
+                int(out_details.get("reasoning_tokens") or 0))
+    details = getattr(usage, "input_tokens_details", None)
+    out_details = getattr(usage, "output_tokens_details", None)
+    return (int(getattr(usage, "input_tokens", 0) or 0),
+            int(getattr(details, "cached_tokens", 0) or 0) if details else 0,
+            int(getattr(details, "cache_write_tokens", 0) or 0) if details else 0,
+            int(getattr(usage, "output_tokens", 0) or 0),
+            int(getattr(out_details, "reasoning_tokens", 0) or 0) if out_details else 0)
+
+
+def _text_of(response: Any) -> str:
+    for item in _event_get(response, "output") or []:
+        content = _event_get(item, "content") or []
+        for part in content:
+            if _event_get(part, "type") == "refusal" or _event_get(item, "type") == "refusal":
+                raise LLMError("refused", "The model declined to answer this question.", 502)
+        if _event_get(item, "type") == "refusal":
+            raise LLMError("refused", "The model declined to answer this question.", 502)
+    text = _event_get(response, "output_text") or ""
+    return str(text)
+
+
+def _done_reason(response: Any) -> str:
+    status = str(_event_get(response, "status") or "completed")
+    if status == "failed":
+        raise LLMError("response failed", "OpenAI failed to generate an answer.", 502)
+    incomplete = _event_get(response, "incomplete_details")
+    reason = ""
+    if incomplete is not None:
+        reason = str(_event_get(incomplete, "reason") or "")
+    if status == "incomplete" or reason == "max_output_tokens":
+        return "length"
+    return "stop"
+
+
+class OpenAIProvider:
+    """Official OpenAI Responses API. One instance is bound to one model name."""
+
+    name = "openai"
+
+    def __init__(self, settings: Settings, model: str, client: Any | None = None,
+                 sleeper=time.sleep):
+        self.settings = settings
         self.model = model
-        self.keep_alive = keep_alive
-        self._timeout = httpx.Timeout(timeout_s, connect=connect_timeout_s)
-        self._client = httpx.Client(base_url=self.base_url, timeout=self._timeout, transport=transport,
-                                    trust_env=False)
-        self._caps: dict[str, set[str]] = {}
+        self.query_model = settings.query_model
+        self.answer_model = settings.llm_model
+        self.api_key = settings.llm_api_key
+        self.store = bool(settings.openai_store)
+        self.retries = max(0, int(settings.openai_max_retries))
+        self._sleeper = sleeper
+        self._client = client
+        self._auth_error: str | None = None
+        if client is None and self.api_key:
+            from openai import OpenAI
 
-    # ------------------------------------------------------------ discovery
-    def _get(self, path: str, timeout: float = 5.0) -> Any:
-        try:
-            r = self._client.get(path, timeout=timeout)
-        except httpx.HTTPError as exc:
-            raise LLMUnavailable(f"GET {path}: {exc}") from exc
-        r.raise_for_status()
-        return r.json()
+            self._client = OpenAI(api_key=self.api_key, max_retries=0,
+                                  timeout=httpx.Timeout(settings.llm_timeout_s, connect=settings.llm_connect_timeout_s))
 
     def list_models(self) -> list[dict[str, Any]]:
-        data = self._get("/api/tags")
-        out = []
-        for m in data.get("models", []):
-            details = m.get("details") or {}
-            out.append({"name": m.get("name"), "size": m.get("size"),
-                        "parameter_size": details.get("parameter_size"),
-                        "quantization": details.get("quantization_level"), "family": details.get("family")})
-        return out
+        """The two configured models. This does not call OpenAI."""
+        return [{"name": self.query_model}, {"name": self.answer_model}]
 
     def capabilities(self, model: str | None = None) -> set[str]:
-        model = model or self.model
-        if model not in self._caps:
-            try:
-                r = self._client.post("/api/show", json={"model": model}, timeout=10.0)
-            except httpx.HTTPError as exc:
-                raise LLMUnavailable(f"POST /api/show: {exc}") from exc
-            if r.status_code == 404:
-                raise LLMModelMissing(model)
-            r.raise_for_status()
-            self._caps[model] = set(r.json().get("capabilities") or ["completion"])
-        return self._caps[model]
+        return {"chat", "streaming", "json"}
 
     def health(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"provider": self.name, "base_url": self.base_url, "model": self.model}
-        try:
-            version = self._get("/api/version").get("version")
-            models = [m["name"] for m in self.list_models()]
-        except (LLMError, httpx.HTTPError, ValueError) as exc:
-            return {**out, "reachable": False, "error": str(exc)}
-        out.update(reachable=True, version=version, models=models, model_available=self.model in models)
-        if self.model in models:
-            try:
-                out["capabilities"] = sorted(self.capabilities())
-            except LLMError as exc:
-                out["error"] = str(exc)
-        return out
-
-    # ------------------------------------------------------------ generation
-    def _payload(self, messages: list[ChatMessage], options: GenerationOptions, model: str,
-                 stream: bool) -> dict[str, Any]:
-        caps = self.capabilities(model)
-        vision = "vision" in caps
-        payload: dict[str, Any] = {
-            "model": model,
-            "messages": [{"role": m.role, "content": m.content,
-                          **({"images": m.images} if m.images and vision else {})} for m in messages],
-            "stream": stream,
-            "keep_alive": self.keep_alive,
-            "options": {"num_ctx": options.num_ctx, "num_predict": options.max_tokens,
-                        "temperature": options.temperature},
+        """Report configuration only. A missing key does not contact OpenAI."""
+        out: dict[str, Any] = {
+            "provider": self.name, "model": self.model, "query_model": self.query_model,
+            "answer_model": self.answer_model, "key_set": bool(self.api_key),
+            "models": [self.query_model, self.answer_model],
+            "storage": "disabled" if not self.store else "enabled",
         }
-        if "thinking" in caps:
-            payload["think"] = False
+        if not self.api_key:
+            return {**out, "reachable": False, "model_available": False, "error": "OPENAI_API_KEY is not set"}
+        if self._auth_error:
+            return {**out, "reachable": False, "model_available": False, "error": self._auth_error}
+        return {**out, "reachable": True, "model_available": True}
+
+    def _require_key(self) -> None:
+        if self._auth_error:
+            raise LLMError("authentication failed", "The OpenAI API key was rejected. No further request was sent.", 401)
+        if not self.api_key or self._client is None:
+            raise LLMError("OPENAI_API_KEY is not set",
+                           "Add your OpenAI API key to the local .env file and restart. No request was sent.", 401)
+
+    def _effort(self, model: str, options: GenerationOptions) -> str:
+        effort = (options.reasoning_effort or "low").strip().lower()
+        if effort not in _EFFORTS:
+            raise LLMError(f"invalid reasoning effort {effort!r}",
+                           "Set the reasoning effort to none, low, medium, high, xhigh or max.", 400)
+        if effort == "none" and any(model == name or model.startswith(name) for name in _REJECTS_NONE):
+            raise LLMError("reasoning effort none is not supported",
+                           "The answer model does not accept reasoning effort 'none'. "
+                           "Set OPENAI_ANSWER_REASONING to low, medium, high, xhigh or max.", 400)
+        return effort
+
+    def _body(self, messages: list[ChatMessage], options: GenerationOptions, model: str, stream: bool) -> dict[str, Any]:
+        effort = self._effort(model, options)
+        instructions, items = _split(messages)
+        if not items:
+            items = [{"role": "user", "content": ""}]
+        body: dict[str, Any] = {
+            "model": model,
+            "input": items,
+            "max_output_tokens": options.max_tokens,
+            "reasoning": {"effort": effort},
+            "store": self.store,
+            "stream": stream,
+        }
+        if instructions:
+            body["instructions"] = instructions
         if options.json_schema is not None:
-            payload["format"] = options.json_schema
-        return payload
+            schema = dict(options.json_schema)
+            schema.setdefault("additionalProperties", False)
+            body["text"] = {"format": {"type": "json_schema", "name": "eventwise_output", "strict": True,
+                                       "schema": schema}}
+        return body
 
-    def _raise_for(self, response: httpx.Response, model: str) -> None:
-        if response.status_code == 404:
-            raise LLMModelMissing(model)
-        if response.status_code >= 400:
+    def _translate(self, exc: Exception, model: str) -> LLMError:
+        from openai import (APIConnectionError, APIStatusError, APITimeoutError, AuthenticationError,
+                            BadRequestError, NotFoundError, PermissionDeniedError, RateLimitError)
+
+        if isinstance(exc, LLMError):
+            return exc
+        if isinstance(exc, AuthenticationError):
+            self._auth_error = "The OpenAI API key was rejected."
+            return LLMError("authentication failed", "The OpenAI API key was rejected. No further request was sent.", 401)
+        if isinstance(exc, PermissionDeniedError):
+            return LLMError("permission denied", "OpenAI refused this request for this API key.", 403)
+        if isinstance(exc, NotFoundError):
+            return LLMModelMissing(model)
+        if isinstance(exc, RateLimitError):
+            blob = f"{getattr(exc, 'code', '')} {getattr(exc, 'body', '')}".lower()
+            if "insufficient_quota" in blob or "billing" in blob or "insufficient_funds" in blob:
+                return LLMError("insufficient quota",
+                                "The OpenAI account does not have enough credit for this request. It was not retried.", 402)
+            return LLMError("rate limited", "OpenAI is rate limiting requests. Wait a moment and try again.", 429)
+        if isinstance(exc, BadRequestError):
+            return LLMError("bad request", "OpenAI rejected the request. Check the model name and token limits.", 400)
+        if isinstance(exc, APITimeoutError):
+            return LLMError(f"timeout: {exc}", "The OpenAI request timed out.", 504)
+        if isinstance(exc, APIConnectionError):
+            return LLMUnavailable(str(exc))
+        if isinstance(exc, APIStatusError) and getattr(exc, "status_code", 0) >= 500:
+            return LLMError(f"server error {exc.status_code}", "OpenAI had a temporary error. Try the question again.", 502)
+        return LLMError(f"OpenAI error: {exc}", "The request to OpenAI failed.", 502)
+
+    def _retryable(self, exc: Exception) -> bool:
+        from openai import APIConnectionError, APIStatusError, APITimeoutError, InternalServerError, RateLimitError
+
+        if isinstance(exc, (APIConnectionError, APITimeoutError, InternalServerError)):
+            return True
+        if isinstance(exc, RateLimitError):
+            blob = f"{getattr(exc, 'code', '')} {getattr(exc, 'body', '')}".lower()
+            return not ("insufficient_quota" in blob or "billing" in blob or "insufficient_funds" in blob)
+        return isinstance(exc, APIStatusError) and getattr(exc, "status_code", 0) >= 500
+
+    def _create(self, body: dict[str, Any]) -> Any:
+        assert self._client is not None
+        delay = 0.5
+        last: Exception | None = None
+        for attempt in range(self.retries + 1):
             try:
-                detail = response.json().get("error", response.text)
-            except ValueError:
-                detail = response.text
-            raise LLMError(f"Ollama error {response.status_code}: {detail}",
-                           f"The local model returned an error: {detail}")
+                return self._client.responses.create(**body)
+            except Exception as exc:
+                last = exc
+                if isinstance(exc, LLMError) or attempt >= self.retries or not self._retryable(exc):
+                    raise self._translate(exc, body["model"]) from exc
+                self._sleeper(delay)
+                delay = min(delay * 2, 8.0)
+        raise self._translate(last or RuntimeError("empty retry"), body["model"])
 
-    @staticmethod
-    def _result(final: dict[str, Any], content: str, model: str, started: float) -> LLMResult:
-        timings = {k: v for k, v in {
-            "load": _ns_to_ms(final.get("load_duration")),
-            "prompt_eval": _ns_to_ms(final.get("prompt_eval_duration")),
-            "eval": _ns_to_ms(final.get("eval_duration")),
-            "total": round((time.perf_counter() - started) * 1000, 1),
-        }.items() if v is not None}
-        return LLMResult(content=content, model=final.get("model", model),
-                         prompt_tokens=final.get("prompt_eval_count"), completion_tokens=final.get("eval_count"),
-                         done_reason=final.get("done_reason"), timings_ms=timings)
+    def _result(self, response: Any, model: str, started: float, first_token: float | None,
+                operation: str) -> LLMResult:
+        content = _text_of(response)
+        if not content.strip():
+            raise LLMError("empty response", "OpenAI returned an empty answer.", 502)
+        input_tokens, cached, cache_write, output_tokens, reasoning = _usage_parts(_event_get(response, "usage"))
+        timings = {"total": round((time.perf_counter() - started) * 1000, 1)}
+        if first_token is not None:
+            timings["first_token"] = round((first_token - started) * 1000, 1)
+        result = LLMResult(content=content, model=str(_event_get(response, "model") or model),
+                           prompt_tokens=input_tokens, completion_tokens=output_tokens,
+                           done_reason=_done_reason(response), timings_ms=timings,
+                           cached_input_tokens=cached, cache_write_tokens=cache_write,
+                           reasoning_tokens=reasoning, operation=operation)
+        log.info("llm_call", extra={"event": "llm_call", "provider": self.name, "model": result.model,
+                                    "operation": operation, "input_tokens": input_tokens,
+                                    "cached_input_tokens": cached, "output_tokens": output_tokens,
+                                    "reasoning_tokens": reasoning, "duration_ms": timings["total"]})
+        return result
 
     def chat(self, messages: list[ChatMessage], options: GenerationOptions | None = None,
              model: str | None = None) -> LLMResult:
-        result = None
-        for item in self.stream_chat(messages, options, model):
-            if isinstance(item, LLMResult):
-                result = item
-        assert result is not None
-        return result
+        options = options or GenerationOptions()
+        model = model or self.model
+        self._require_key()
+        started = time.perf_counter()
+        response = self._create(self._body(messages, options, model, stream=False))
+        return self._result(response, model, started, None, options.operation)
 
     def stream_chat(self, messages: list[ChatMessage], options: GenerationOptions | None = None,
                     model: str | None = None) -> Iterator[str | LLMResult]:
-        """Yields text chunks, then one final ``LLMResult`` with the full content and statistics."""
+        """Yield text deltas, then one ``LLMResult``. A failure after the first delta is not retried."""
         options = options or GenerationOptions()
         model = model or self.model
-        payload = self._payload(messages, options, model, stream=True)
+        self._require_key()
         started = time.perf_counter()
+        events = self._create(self._body(messages, options, model, stream=True))
         parts: list[str] = []
+        final = None
         first_token: float | None = None
         try:
-            with self._client.stream("POST", "/api/chat", json=payload) as response:
-                if response.status_code >= 400:
-                    response.read()
-                    self._raise_for(response, model)
-                final: dict[str, Any] = {}
-                for line in response.iter_lines():
-                    if not line.strip():
-                        continue
-                    data = json.loads(line)
-                    if data.get("error"):
-                        raise LLMError(f"Ollama error: {data['error']}", f"The local model failed: {data['error']}")
-                    chunk = (data.get("message") or {}).get("content") or ""
-                    if chunk:
+            for event in events:
+                kind = _event_type(event)
+                if kind == "response.output_text.delta":
+                    delta = _event_get(event, "delta") or ""
+                    if delta:
                         if first_token is None:
                             first_token = time.perf_counter()
-                        parts.append(chunk)
-                        yield chunk
-                    if data.get("done"):
-                        final = data
-                        break
-        except httpx.TimeoutException as exc:
-            raise LLMError(f"Ollama timed out: {exc}", "The local model took too long to answer. "
-                                                       "Try a smaller model or fewer sources.", 504) from exc
-        except httpx.HTTPError as exc:
-            raise LLMUnavailable(f"POST /api/chat: {exc}") from exc
-        result = self._result(final, "".join(parts), model, started)
-        if first_token is not None:
-            result.timings_ms["first_token"] = round((first_token - started) * 1000, 1)
-        stats = {k: v for k, v in result.to_dict().items() if k != "content"}
-        log.info("llm_call", extra={"event": "llm_call", **stats, "chars": len(result.content)})
-        yield result
-
-
-class OpenAICompatibleProvider:
-    """Any local server that implements ``/v1/chat/completions`` (LM Studio, llama.cpp server, ...)."""
-
-    name = "openai_compatible"
-
-    def __init__(self, base_url: str, model: str, api_key: str = "", timeout_s: float = 300.0):
-        from openai import OpenAI
-
-        self.base_url = base_url.rstrip("/")
-        self.model = model
-        self._client = OpenAI(base_url=self.base_url, api_key=api_key or "not-needed", timeout=timeout_s,
-                              max_retries=0)
-
-    def list_models(self) -> list[dict[str, Any]]:
-        try:
-            return [{"name": m.id} for m in self._client.models.list().data]
+                        parts.append(delta)
+                        yield delta
+                elif kind in ("response.completed", "response.incomplete"):
+                    final = _event_get(event, "response")
+                elif kind == "response.failed":
+                    raise LLMError("response failed", "OpenAI failed to generate an answer.", 502)
+                elif kind in ("response.refusal.done", "response.refusal.delta"):
+                    if kind == "response.refusal.done":
+                        raise LLMError("refused", "The model declined to answer this question.", 502)
+        except LLMError:
+            raise
         except Exception as exc:
-            raise LLMUnavailable(str(exc)) from exc
-
-    def capabilities(self, model: str | None = None) -> set[str]:
-        return {"completion"}
-
-    def health(self) -> dict[str, Any]:
-        out: dict[str, Any] = {"provider": self.name, "base_url": self.base_url, "model": self.model}
-        try:
-            models = [m["name"] for m in self.list_models()]
-        except LLMError as exc:
-            return {**out, "reachable": False, "error": str(exc)}
-        return {**out, "reachable": True, "models": models, "model_available": self.model in models,
-                "capabilities": ["completion"]}
-
-    def chat(self, messages, options=None, model=None) -> LLMResult:
-        result = None
-        for item in self.stream_chat(messages, options, model):
-            if isinstance(item, LLMResult):
-                result = item
-        assert result is not None
-        return result
-
-    def stream_chat(self, messages, options=None, model=None):
-        options = options or GenerationOptions()
-        model = model or self.model
-        started = time.perf_counter()
-        parts: list[str] = []
-        try:
-            stream = self._client.chat.completions.create(
-                model=model, messages=[{"role": m.role, "content": m.content} for m in messages],
-                max_tokens=options.max_tokens, temperature=options.temperature, stream=True)
-            for event in stream:
-                delta = event.choices[0].delta.content if event.choices else None
-                if delta:
-                    parts.append(delta)
-                    yield delta
-        except Exception as exc:
-            raise LLMError(f"OpenAI-compatible server error: {exc}", "The local model server returned an error.") from exc
-        yield LLMResult(content="".join(parts), model=model,
-                        timings_ms={"total": round((time.perf_counter() - started) * 1000, 1)})
+            raise self._translate(exc, model) from exc
+        if final is None:
+            raise LLMError("empty stream", "OpenAI returned no completed response.", 502)
+        yield self._result(final, model, started, first_token, options.operation)
 
 
-def create_provider(settings: Settings, model: str | None = None) -> LLMProvider:
-    """Build the configured provider. Offline mode rejects non-local endpoints."""
+def create_provider(settings: Settings, model: str | None = None) -> OpenAIProvider:
+    """Build the OpenAI provider. There is no local-model fallback."""
     settings.validate()
-    model = model or settings.llm_model
-    if settings.llm_provider == "ollama":
-        return OllamaProvider(settings.llm_base_url, model, settings.llm_timeout_s,
-                              settings.llm_connect_timeout_s, settings.llm_keep_alive)
-    return OpenAICompatibleProvider(settings.llm_base_url, model, settings.llm_api_key, settings.llm_timeout_s)
+    if settings.llm_provider != "openai":
+        raise ValueError("EventWise answers through the OpenAI API. Set LLM_PROVIDER=openai. "
+                         "Local Ollama inference is not used.")
+    return OpenAIProvider(settings, model or settings.llm_model)

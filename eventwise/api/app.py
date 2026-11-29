@@ -1,7 +1,7 @@
 """Local web application: library, cited chat, learning items and settings.
 
 Everything runs on this machine: PostgreSQL on localhost, the MiniLM embedder in
-process, and generation through a local Ollama server. The server binds to
+process, and generation through the OpenAI Responses API. The server binds to
 loopback only, rejects foreign Host/Origin headers and requires a custom
 header on state-changing requests, so other websites cannot drive it.
 """
@@ -335,17 +335,21 @@ def create_app(settings: Settings | None = None, embedder=None, provider_factory
             db_info.update(ok=False, error=str(exc))
         runtime = s.chat.runtime()
         try:
-            ollama = s.chat.provider(runtime.llm_model).health()
+            llm = s.chat.provider(runtime.llm_model).health()
         except Exception as exc:
-            ollama = {"reachable": False, "error": str(exc)}
-        ollama["model"] = runtime.llm_model
-        ollama["model_available"] = runtime.llm_model in (ollama.get("models") or [])
+            llm = {"reachable": False, "error": str(exc)}
+        llm["model"] = runtime.llm_model
+        llm["query_model"] = runtime.query_model
+        names = list(dict.fromkeys([*(llm.get("models") or []), runtime.query_model, runtime.llm_model]))
+        llm["models"] = names
+        llm["model_available"] = bool(llm.get("reachable")) and runtime.llm_model in names
+        llm.pop("error", None) if llm.get("reachable") else None
         emb = s.embedder
         embedder_info = {"name": emb.name, "dim": emb.dim, "loaded": bool(getattr(emb, "loaded", True)),
                          "error": s.embedder_error}
-        ok = db_info.get("ok") and ollama.get("reachable") and ollama["model_available"] and not s.embedder_error
+        ok = db_info.get("ok") and llm.get("reachable") and llm["model_available"] and not s.embedder_error
         return {"status": "ok" if ok else "degraded", "offline": settings.offline, "database": db_info,
-                "llm": ollama, "embedder": embedder_info, "processing": s.library.status(),
+                "llm": llm, "embedder": embedder_info, "processing": s.library.status(),
                 "index": s.index.stats(), "extractor_version": EXTRACTOR_VERSION}
 
     @app.get("/api/settings")
@@ -362,11 +366,6 @@ def create_app(settings: Settings | None = None, embedder=None, provider_factory
         from dataclasses import asdict
 
         values = body.model_dump(exclude_none=True)
-        if "llm_model" in values:
-            models = [m["name"] for m in st(request).chat.provider().list_models()]
-            if values["llm_model"] not in models:
-                raise HTTPException(400, f"Model '{values['llm_model']}' is not installed in Ollama. "
-                                         f"Run: ollama pull {values['llm_model']}")
         return {"runtime": asdict(st(request).chat.update_runtime(values))}
 
     @app.get("/api/models")
@@ -379,7 +378,12 @@ def create_app(settings: Settings | None = None, embedder=None, provider_factory
             except LLMError:
                 caps = []
             out.append({**m, "capabilities": caps})
-        return {"models": out, "current": st(request).chat.runtime().llm_model}
+        runtime = st(request).chat.runtime()
+        return {"models": out, "current": runtime.llm_model, "query_model": runtime.query_model}
+
+    @app.get("/api/usage")
+    def usage(request: Request, conversation_id: int | None = None) -> dict[str, Any]:
+        return st(request).chat.usage.summary(conversation_id)
 
     # ------------------------------------------------------------ documents
     @app.get("/api/documents")

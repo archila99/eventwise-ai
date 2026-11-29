@@ -12,7 +12,7 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .llm import ChatMessage, GenerationOptions, LLMError, LLMProvider
+from .llm import ChatMessage, GenerationOptions, LLMError, SpendingLimit, LLMProvider
 
 MAX_QUERIES = 3
 MAX_CONCEPTS = 8
@@ -49,6 +49,7 @@ _SCHEMA = {
         "queries": {"type": "array", "items": {"type": "string"}},
     },
     "required": ["language", "intent", "concepts", "identifiers", "queries"],
+    "additionalProperties": False,
 }
 
 
@@ -136,8 +137,13 @@ def analyse_code(question: str, code: str, language: str | None, history: list[d
     try:
         result = provider.chat(
             [ChatMessage("system", ANALYSIS_PROMPT), ChatMessage("user", body)],
-            GenerationOptions(num_ctx=min(cfg.num_ctx, 8192), max_tokens=400, temperature=0.0,
-                              json_schema=_SCHEMA))
+            GenerationOptions(num_ctx=min(cfg.num_ctx, 8192),
+                              max_tokens=getattr(cfg, "query_max_tokens", 400),
+                              temperature=0.0, json_schema=_SCHEMA,
+                              reasoning_effort=getattr(cfg, "query_reasoning", "low"),
+                              operation="analysis"))
+    except SpendingLimit:
+        raise
     except LLMError as exc:
         return fallback_analysis(question, code, hint, f"Code analysis failed ({exc.user_message}).")
     parsed = parse_analysis(result.content, hint)

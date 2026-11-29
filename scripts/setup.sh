@@ -1,10 +1,9 @@
 #!/usr/bin/env bash
-# One-time setup (needs internet once): Python environment, embedding model,
-# Ollama model and database. Everything afterwards runs offline.
+# One-time setup (needs internet once): Python environment, embedding model
+# and database. Answers use OpenAI; this script does not install or start Ollama.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-MODEL="${EVENTWISE_LLM_MODEL:-qwen3.5:9b-q4_K_M}"
 PY="${PYTHON:-python3}"
 
 echo "==> Python environment (.venv)"
@@ -23,25 +22,9 @@ e = SentenceTransformerEmbedder(s.embedding_model, str(s.model_cache_dir), allow
 print("embedding dimension:", e.encode(["setup check"]).shape[1])
 EOF
 
-echo "==> Ollama"
-if ! command -v ollama >/dev/null 2>&1; then
-  echo "Ollama is not installed. Install it natively (Metal acceleration):"
-  echo "    brew install ollama && brew services start ollama"
-  exit 1
-fi
-if ! curl -fsS --max-time 3 http://127.0.0.1:11434/api/version >/dev/null; then
-  echo "Starting Ollama (brew services)…"
-  brew services start ollama >/dev/null 2>&1 || (nohup ollama serve >/dev/null 2>&1 &)
-  for _ in $(seq 1 20); do
-    curl -fsS --max-time 2 http://127.0.0.1:11434/api/version >/dev/null && break
-    sleep 1
-  done
-fi
-if ollama list | awk 'NR>1 {print $1}' | grep -qx "$MODEL"; then
-  echo "Model $MODEL is already installed."
-else
-  ollama pull "$MODEL"
-fi
+echo "==> OpenAI"
+echo "Answers use the OpenAI API. Put OPENAI_API_KEY in .env (see .env.example)."
+echo "Nothing is pulled from Ollama."
 
 echo "==> Database"
 .venv/bin/python -m eventwise.admin migrate

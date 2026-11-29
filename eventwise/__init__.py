@@ -1,7 +1,7 @@
 """EventWise: a local-first library of technical documents with cited answers.
 
 Extraction, indexing and retrieval live in their own packages; persistence in
-``db`` and ``library``; local generation in ``llm``; answering in ``rag`` and
+``db`` and ``library``; OpenAI generation in ``llm``; answering in ``rag`` and
 ``chat``; the web application in ``api``.
 """
 

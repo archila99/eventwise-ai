@@ -130,13 +130,15 @@
   <section id="view-settings" class="view page" hidden>
     <h1>Settings</h1>
     <div class="cards">
-      <div class="card"><h2>Local model (Ollama)</h2><dl id="llm-status"></dl></div>
+      <div class="card"><h2>OpenAI</h2><dl id="llm-status"></dl>
+        <p class="muted">A question, any code you attach, recent conversation context and the retrieved passages are sent to OpenAI. Uploaded books, embeddings and the full conversation stay on this computer. Response storage is off. Web search is not used.</p></div>
+      <div class="card"><h2>Estimated usage</h2><dl id="usage-status"></dl>
+        <p class="muted">These amounts use the configured token prices. They are not your OpenAI billing balance.</p></div>
       <div class="card"><h2>Database</h2><dl id="db-status"></dl></div>
       <div class="card"><h2>Embeddings and processing</h2><dl id="emb-status"></dl></div>
     </div>
     <form id="settings-form" class="settings-form">
       <h2>Answer generation</h2>
-      <label>Model <select name="llm_model" id="model-select"></select></label>
       <p id="model-caps" class="muted"></p>
       <label>Temperature <input name="temperature" type="number" step="0.05"></label>
       <label>Context window (tokens) <input name="num_ctx" type="number" step="1024"></label>
@@ -150,7 +152,7 @@
       <h2>Conversation</h2>
       <label>Previous turns sent with a follow-up <input name="history_turns" type="number"></label>
       <label class="check"><input name="condense_followups" type="checkbox"> Rewrite follow-up questions before searching</label>
-      <label class="check"><input name="use_vision" type="checkbox"> Send figure images to vision-capable models</label>
+      <p class="muted">Figure images stay on this computer and are not sent to OpenAI. Reasoning models ignore the temperature setting.</p>
       <div class="row"><button type="submit">Save settings</button><span id="settings-msg" class="status" role="status"></span></div>
     </form>
   </section>

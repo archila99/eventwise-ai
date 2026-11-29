@@ -1,8 +1,8 @@
-"""Ask the library a question from the terminal (local model, saved as a conversation).
+"""Ask the library a question from the terminal (OpenAI, saved as a conversation).
 
     python -m eventwise.ask "question" [--conversation ID] [--doc DOCUMENT_ID ...] [--json]
 
-Uses the same database, retrieval and Ollama model as the web application.
+Uses the same database, retrieval and OpenAI models as the web application.
 """
 
 from __future__ import annotations

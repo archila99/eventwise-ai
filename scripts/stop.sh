@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Stop the EventWise server started by scripts/start.sh (Ollama keeps running).
+# Stop the EventWise server started by scripts/start.sh. The database and Ollama are left as they are.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

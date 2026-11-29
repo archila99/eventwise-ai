@@ -231,4 +231,4 @@ def test_model_unavailable_is_reported(env):
     with _client(settings, provider) as c:
         cid = c.post("/api/conversations", json={}, headers=H).json()["id"]
         r = c.post(f"/api/conversations/{cid}/messages?stream=false", json={"question": "hi"}, headers=H)
-        assert r.status_code == 503 and "Ollama" in r.json()["message"]
+        assert r.status_code == 503 and "could not be reached" in r.json()["message"]

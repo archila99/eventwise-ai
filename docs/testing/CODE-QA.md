@@ -1,6 +1,6 @@
 # Code-aware questions
 
-A question can carry a separate code snippet. The snippet is stored unchanged and, when it is present, one local Ollama call turns it into search queries before the existing hybrid retrieval and the existing answer call. Text-only questions do not make that extra call.
+A question can carry a separate code snippet. The snippet is stored unchanged and, when it is present, one analysis call turns it into search queries before the existing hybrid retrieval and the answer call. Text-only questions do not make that extra call. The measurements below used Ollama. Current generation is the OpenAI path in `docs/testing/OPENAI.md`.
 
 ## Decisions
 
@@ -9,7 +9,7 @@ A question can carry a separate code snippet. The snippet is stored unchanged an
 | Request | `question` stays required. `code` (max 20,000 characters) and `language` (max 40) are optional. A body with only `question` behaves as before |
 | Storage | Migration `0002_message_code.sql` adds nullable `messages.code` and `messages.code_language`. Answers leave both null. The snippet is not passed through `normalise_question`, which collapses spaces inside a line |
 | When to analyse | Only if this turn has non-blank code. A later text follow-up does not analyse again. It still uses the existing follow-up rewrite, and that rewrite sees up to 500 characters of the earlier snippet. The answer prompt sees up to 2,000 |
-| Analysis model | The configured model (`qwen3.5:9b-q4_K_M`), temperature 0, at most 400 tokens, JSON schema. Thinking stays off, as for every other call. The snippet in this prompt is truncated at 4,000 characters. The answer prompt receives the full snippet |
+| Analysis model | The run below used `qwen3.5:9b-q4_K_M`. Current analysis uses `gpt-6-luna` (reasoning `low`, at most 400 tokens, strict JSON). The snippet in the analysis prompt is truncated at 4,000 characters. The answer prompt receives the full snippet |
 | Analysis result | Language, intent, up to 8 concepts, up to 16 identifiers, up to 3 search queries. A language the user picked overrides the model's language guess |
 | Fallback | On timeout, `LLMError`, or JSON that has no concepts, identifiers, or queries: no invented concepts. Identifiers are taken from the snippet (dotted names, camelCase, `CONST` tokens, comparison operators, and `FOR UPDATE`). At most one extra query, the question plus those names |
 | Retrieval | The question plus the generated queries, at most 4 unique strings, through the existing BM25 + MiniLM + RRF search. Lists are fused again with RRF (`1/(rrf_k+rank)`) on `element_id`. Document filters apply to every query. No second embedding model |
