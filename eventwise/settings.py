@@ -56,7 +56,6 @@ class Settings:
     embedding_model: str = "sentence-transformers/all-MiniLM-L6-v2"
 
     llm_provider: str = "openai"
-    llm_base_url: str = "https://api.openai.com/v1"  # unused: the SDK talks to the official API
     llm_model: str = "gpt-6.2-sol"  # answers
     query_model: str = "gpt-6-luna"  # analysis, rewriting, search queries
     llm_api_key: str = ""
@@ -68,7 +67,6 @@ class Settings:
     query_reasoning: str = "low"
     answer_reasoning: str = "medium"
     llm_temperature: float = 0.2
-    llm_keep_alive: str = "30m"  # unused; kept so older environment files still parse
     openai_max_retries: int = 2
     openai_store: bool = False
     monthly_limit_usd: float = 10.0  # 0 disables the application cap
@@ -143,7 +141,6 @@ class Settings:
             model_cache_dir=_path(g("EVENTWISE_MODEL_CACHE"), d.model_cache_dir),
             embedding_model=g("EVENTWISE_EMBEDDING_MODEL") or d.embedding_model,
             llm_provider=(g("LLM_PROVIDER") or g("EVENTWISE_LLM_PROVIDER") or d.llm_provider).strip().lower(),
-            llm_base_url=(g("EVENTWISE_LLM_BASE_URL") or d.llm_base_url).rstrip("/"),
             llm_model=g("OPENAI_ANSWER_MODEL") or g("EVENTWISE_LLM_MODEL") or d.llm_model,
             query_model=g("OPENAI_QUERY_MODEL") or g("EVENTWISE_QUERY_MODEL") or d.query_model,
             llm_api_key=g("OPENAI_API_KEY") or g("EVENTWISE_LLM_API_KEY") or "",
@@ -155,7 +152,6 @@ class Settings:
             query_reasoning=(g("OPENAI_QUERY_REASONING") or d.query_reasoning).strip().lower(),
             answer_reasoning=(g("OPENAI_ANSWER_REASONING") or d.answer_reasoning).strip().lower(),
             llm_temperature=float(g("EVENTWISE_LLM_TEMPERATURE") or d.llm_temperature),
-            llm_keep_alive=g("EVENTWISE_LLM_KEEP_ALIVE") or d.llm_keep_alive,
             openai_max_retries=int(g("OPENAI_MAX_RETRIES") or d.openai_max_retries),
             openai_store=_bool(g("OPENAI_STORE_RESPONSES"), d.openai_store),
             monthly_limit_usd=float(g("OPENAI_MONTHLY_LIMIT_USD") or d.monthly_limit_usd),

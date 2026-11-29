@@ -212,13 +212,9 @@ Question answering, 25 October 2026, report `eval/results/qa_eval_20261025T11561
 
 Retrieval only, 22 October 2026, with no model call. Hybrid Recall@10 was 100% on the 8 priority questions, 97% on the 16 development questions, and 100% on the 10 held-out questions. Development questions were used while tuning the ranking. One setting was changed after the first held-out run, so that set is no longer strictly unseen.
 
-To rerun retrieval scoring on a machine that already has the private gold file and the index:
+The old file-index retrieval scorer was removed. It needed a private gold file and `.cache/index`, which are not the library the app searches. The October 2026 retrieval numbers above are historical.
 
-```bash
-.venv/bin/python eval/retrieval_eval.py
-```
-
-`eval/run_qa_eval.py` calls the paid API. Do not run it unless you intend to make those requests. `--dry-run` scores retrieval and prompt construction without calling the API, and it still needs `eval/qa_gold.json`.
+`eval/run_qa_eval.py` still grades the competition questions. The tests import that grader. It calls the paid API if you run it, and it needs `eval/qa_gold.json`, which is not in the repository. Do not run it unless you intend to make those requests.
 
 ## Known limitations
 

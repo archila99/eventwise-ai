@@ -246,10 +246,22 @@ def test_real_model_dimensions_and_similarity():
     assert emb.encode([]).shape == (0, 384)
 
 
-@pytest.mark.skipif(not Path(".cache/index/manifest.json").exists(), reason="corpus index not built")
-def test_corpus_index_identifier_lookup():
-    r = HybridRetriever(IndexStore(".cache/index").load(), embedder=None)
-    resp = r.search("CW-AGR-2026-003", top_k=10, mode="bm25")
-    names = {x.doc_name for x in resp.results}
-    assert "Agreement_CW-AGR-2026-003.pdf" in names
-    assert {"Invoice_CES-26-0388.pdf", "Invoice_CES-26-0431.pdf"} & names
+def test_identifier_lookup_uses_a_synthetic_index(tmp_path):
+    """BM25 finds a document by a distinctive identifier without the old corpus index.
+
+    A few unrelated documents keep the identifier rare. On a two-document index BM25
+    scores can be negative and are dropped.
+    """
+    src = tmp_path / "docs"
+    src.mkdir()
+    write_docx(src / "Agreement_CW-AGR-2026-003.docx", "Agreement",
+               ["Reference CW-AGR-2026-003 covers the crew contract."])
+    write_docx(src / "Invoice_CES-26-0388.docx", "Invoice", ["Invoice CES-26-0388 was paid."])
+    for n in range(4):
+        write_docx(src / f"note-{n}.docx", f"Note {n}", [f"Unrelated note {n} about venue catering and parking."])
+    index, extracted = tmp_path / "index", tmp_path / "extracted"
+    sync_index([src], FakeEmbedder(), index, extracted)
+    resp = HybridRetriever(IndexStore(index).load(), embedder=None).search("CW-AGR-2026-003", top_k=10, mode="bm25")
+    names = {item.doc_name for item in resp.results}
+    assert "Agreement_CW-AGR-2026-003.docx" in names
+    assert "Invoice_CES-26-0388.docx" not in names
