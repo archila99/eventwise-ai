@@ -10,7 +10,7 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
-ElementKind = Literal["heading", "text", "table", "figure"]
+ElementKind = Literal["heading", "text", "table", "figure", "code"]
 Severity = Literal["info", "warning", "error"]
 
 BBox = tuple[float, float, float, float]

@@ -35,8 +35,9 @@ htmlcov/
 build/
 dist/
 
-# Local extraction and retrieval caches
-# Includes document JSON, images, embeddings and indexes
+# Local caches. .cache/models is the MiniLM weight cache the app loads
+# (allow_download=False). The old .cache/index and .cache/extracted trees
+# were the pre-PostgreSQL corpus and are not part of the running app.
 .cache/
 
 # Operating system files
@@ -88,3 +89,6 @@ docs/ARCHITECTURE_PLAN.md
 # Ground-truth evaluation answers
 eval/retrieval_gold.json
 eval/qa_gold.json
+
+# Local application state: database, stored documents, extracted content, backups, logs
+var/

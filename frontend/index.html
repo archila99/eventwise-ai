@@ -3,56 +3,175 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>EventWise AI</title>
+  <title>EventWise — your engineering library</title>
+  <link rel="stylesheet" href="/static/vendor/highlight-github.min.css">
   <link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-  <main class="wrap">
-    <header>
-      <h1>EventWise AI</h1>
-      <p class="lede">Ask a question about the indexed documents. Each answer is tied to the passages it came from.</p>
-    </header>
+  <header class="topbar">
+    <span class="brand">EventWise</span>
+    <nav aria-label="Main">
+      <a href="#/chat" data-view="chat">Chat</a>
+      <a href="#/library" data-view="library">Library</a>
+      <a href="#/learning" data-view="learning">Learning</a>
+      <a href="#/settings" data-view="settings">Settings</a>
+    </nav>
+    <span id="health" class="health" role="status" title="Local services"></span>
+  </header>
 
-    <section class="add" aria-labelledby="add-heading">
-      <h2 id="add-heading">Add documents</h2>
-      <p class="hint">PDF and DOCX files join the one shared knowledge base, including files inside folders.</p>
-      <div class="actions">
-        <button id="add-files" type="button">Add files</button>
-        <button id="add-folder" type="button" class="secondary">Add folder</button>
-        <button id="upload" type="button" hidden>Upload</button>
+  <!-- Chat -->
+  <section id="view-chat" class="view chat" hidden>
+    <aside class="sidebar" aria-label="Conversations">
+      <button id="new-chat" type="button" class="wide">New conversation</button>
+      <input id="chat-search" type="search" placeholder="Search conversations" aria-label="Search conversations">
+      <ul id="chat-list" class="chat-list"></ul>
+    </aside>
+    <div class="chat-main">
+      <div class="chat-head">
+        <h1 id="chat-title">New conversation</h1>
+        <div class="chat-actions">
+          <button id="rename-chat" type="button" class="ghost" hidden>Rename</button>
+          <button id="delete-chat" type="button" class="ghost danger" hidden>Delete</button>
+        </div>
       </div>
-      <input id="file-input" type="file" accept=".pdf,.docx,application/pdf" multiple hidden>
-      <input id="folder-input" type="file" webkitdirectory multiple hidden>
-      <p id="selection" class="hint" hidden></p>
-      <ul id="file-list"></ul>
-      <p id="knowledge" class="knowledge" role="status"></p>
-    </section>
+      <div id="messages" class="messages" aria-live="polite"></div>
+      <form id="composer" class="composer">
+        <div class="scope">
+          <label for="scope">Search in</label>
+          <select id="scope"></select>
+          <label for="kind">Content</label>
+          <select id="kind">
+            <option value="">Everything</option>
+            <option value="code">Code only</option>
+            <option value="text">Text only</option>
+            <option value="table">Tables only</option>
+            <option value="figure">Figures only</option>
+          </select>
+        </div>
+        <details class="code-entry">
+          <summary>Add code (optional)</summary>
+          <div class="code-tools">
+            <label for="code-language">Language</label>
+            <select id="code-language">
+              <option value="">Auto detect</option>
+              <option>Java</option>
+              <option>Python</option>
+              <option>JavaScript</option>
+              <option>TypeScript</option>
+              <option>SQL</option>
+              <option>Go</option>
+              <option>Rust</option>
+              <option>C</option>
+              <option>C++</option>
+              <option>C#</option>
+              <option>Kotlin</option>
+            </select>
+          </div>
+          <textarea id="code" rows="6" maxlength="20000" spellcheck="false"
+            placeholder="Paste a snippet. Indentation and line breaks are kept."></textarea>
+        </details>
+        <div class="compose-row">
+          <textarea id="question" rows="2" maxlength="4000"
+            placeholder="Ask about programming, architecture, a library or a book… (Enter to send, Shift+Enter for a new line)"></textarea>
+          <button id="send" type="submit">Ask</button>
+        </div>
+        <p id="chat-status" class="status" role="status"></p>
+      </form>
+    </div>
+  </section>
 
-    <form id="ask-form">
-      <label for="document">Document</label>
-      <select id="document" name="document">
-        <option value="">All documents</option>
+  <!-- Library -->
+  <section id="view-library" class="view page" hidden>
+    <h1>Library</h1>
+    <div id="dropzone" class="dropzone">
+      <p><strong>Add PDF or DOCX files</strong> — drop them here or
+        <button id="pick-files" type="button" class="link">choose files</button>.
+        Each file is processed once and kept on this computer.</p>
+      <input id="file-input" type="file" accept=".pdf,.docx" multiple hidden>
+      <ul id="upload-results" class="upload-results"></ul>
+    </div>
+    <div class="filters">
+      <input id="doc-search" type="search" placeholder="Filter by title, author or file name" aria-label="Filter documents">
+      <select id="doc-tag" aria-label="Filter by tag"><option value="">All tags</option></select>
+      <select id="doc-status" aria-label="Filter by status">
+        <option value="">Any status</option><option value="ready">Ready</option>
+        <option value="processing">Processing</option><option value="queued">Queued</option>
+        <option value="failed">Failed</option>
       </select>
-
-      <label for="question">Question</label>
-      <textarea id="question" name="question" rows="4" placeholder="What do the documents say?"></textarea>
-
-      <div class="actions">
-        <button id="ask" type="submit" disabled>Ask</button>
-        <p id="status" class="status" role="status" hidden>Searching the documents…</p>
-      </div>
+    </div>
+    <p id="doc-summary" class="muted"></p>
+    <ul id="documents" class="documents"></ul>
+    <h2>Search passages</h2>
+    <form id="passage-form" class="filters">
+      <input id="passage-q" type="search" placeholder="Search the text and code of every document" aria-label="Search passages">
+      <button type="submit">Search</button>
     </form>
+    <ul id="passages" class="passages"></ul>
+  </section>
 
-    <p id="error" class="error" role="alert" hidden></p>
+  <!-- Learning -->
+  <section id="view-learning" class="view page" hidden>
+    <h1>Learning</h1>
+    <div class="tabs" role="tablist">
+      <button type="button" role="tab" data-tab="saved" class="tab active">Saved answers</button>
+      <button type="button" role="tab" data-tab="bookmarks" class="tab">Bookmarks</button>
+      <button type="button" role="tab" data-tab="notes" class="tab">Notes</button>
+    </div>
+    <input id="learn-search" type="search" placeholder="Search" aria-label="Search learning items">
+    <form id="note-form" class="note-form" hidden>
+      <input id="note-title" maxlength="200" placeholder="Note title">
+      <textarea id="note-body" rows="4" maxlength="50000" placeholder="Write a note (Markdown supported)"></textarea>
+      <button type="submit">Add note</button>
+    </form>
+    <ul id="learn-list" class="learn-list"></ul>
+  </section>
 
-    <section id="result" hidden>
-      <h2>Answer</h2>
-      <p id="answer"></p>
-      <h2>Citations</h2>
-      <ul id="citations"></ul>
-      <p id="no-citations" hidden>No citations.</p>
-    </section>
-  </main>
-  <script src="/static/app.js"></script>
+  <!-- Settings -->
+  <section id="view-settings" class="view page" hidden>
+    <h1>Settings</h1>
+    <div class="cards">
+      <div class="card"><h2>OpenAI</h2><dl id="llm-status"></dl>
+        <p class="muted">A question, any code you attach, recent conversation context and the retrieved passages are sent to OpenAI. Uploaded books, embeddings and the full conversation stay on this computer. Response storage is off. Web search is not used.</p></div>
+      <div class="card"><h2>Estimated usage</h2><dl id="usage-status"></dl>
+        <p class="muted">These amounts use the configured token prices. They are not your OpenAI billing balance.</p></div>
+      <div class="card"><h2>Database</h2><dl id="db-status"></dl></div>
+      <div class="card"><h2>Embeddings and processing</h2><dl id="emb-status"></dl></div>
+    </div>
+    <form id="settings-form" class="settings-form">
+      <h2>Answer generation</h2>
+      <p id="model-caps" class="muted"></p>
+      <label>Temperature <input name="temperature" type="number" step="0.05"></label>
+      <label>Context window (tokens) <input name="num_ctx" type="number" step="1024"></label>
+      <label>Maximum answer length (tokens) <input name="max_tokens" type="number" step="50"></label>
+      <h2>Retrieval</h2>
+      <label>Passages given to the model <input name="top_k" type="number"></label>
+      <label>Candidates per search method <input name="candidate_k" type="number"></label>
+      <label>RRF constant <input name="rrf_k" type="number"></label>
+      <label>Keyword (BM25) weight <input name="bm25_weight" type="number" step="0.1"></label>
+      <label>Semantic (vector) weight <input name="dense_weight" type="number" step="0.1"></label>
+      <h2>Conversation</h2>
+      <label>Previous turns sent with a follow-up <input name="history_turns" type="number"></label>
+      <label class="check"><input name="condense_followups" type="checkbox"> Rewrite follow-up questions before searching</label>
+      <p class="muted">Figure images stay on this computer and are not sent to OpenAI. Reasoning models ignore the temperature setting.</p>
+      <div class="row"><button type="submit">Save settings</button><span id="settings-msg" class="status" role="status"></span></div>
+    </form>
+  </section>
+
+  <!-- Source viewer -->
+  <aside id="viewer" class="viewer" hidden aria-label="Source">
+    <div class="viewer-head">
+      <div>
+        <h2 id="viewer-title"></h2>
+        <p id="viewer-meta" class="muted"></p>
+      </div>
+      <button id="viewer-close" type="button" class="ghost" aria-label="Close source">Close</button>
+    </div>
+    <div class="viewer-actions" id="viewer-actions"></div>
+    <div id="viewer-body" class="viewer-body"></div>
+  </aside>
+
+  <div id="toast" class="toast" role="status" hidden></div>
+  <script src="/static/vendor/highlight.min.js"></script>
+  <script type="module" src="/static/app.js"></script>
 </body>
 </html>

@@ -17,6 +17,9 @@ class IndexConfig:
     # 256 word pieces (~180 words), so longer units would be silently truncated.
     max_unit_words: int = 160
     chunk_overlap_words: int = 30
+    # Code listings are split on line boundaries.
+    max_code_lines: int = 40
+    code_overlap_lines: int = 4
     # Tables with more data rows (or words) than this also get row-group units.
     table_rows_threshold: int = 8
     table_words_threshold: int = 160

@@ -16,6 +16,7 @@ from pathlib import Path
 import pymupdf
 
 from ..captions import Caption, match_by_geometry, parse_caption
+from ..code import guess_language, is_mono_font, looks_like_code_line
 from ...models import (
     BBox,
     CaptionMatch,
@@ -37,7 +38,8 @@ TEXT_FLAGS = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
 
 PAGE_NUMBER = re.compile(r"^(?:page\s+)?(\d{1,4})(?:\s*(?:/|of)\s*\d{1,4})?$", re.IGNORECASE)
 NUMBERED_HEADING = re.compile(r"^(\d+(?:\.\d+)*)\.?\s+\S")
-ID_PREFIX = {"heading": "h", "text": "x", "table": "tab", "figure": "fig"}
+ID_PREFIX = {"heading": "h", "text": "x", "table": "tab", "figure": "fig", "code": "c"}
+CODE_LINE_FRACTION = 0.8  # share of a block's lines that must be monospaced for a code block
 
 
 @dataclass
@@ -46,6 +48,10 @@ class _Line:
     bbox: BBox
     size: float
     bold: bool
+    mono: bool = False
+    raw: str = ""  # line text with internal spacing kept (trailing whitespace removed)
+    x_text: float = 0.0  # x of the first non-space character
+    char_w: float = 0.0  # monospaced character width, 0 when unknown
 
 
 @dataclass
@@ -130,10 +136,22 @@ def _read_blocks(page: pymupdf.Page) -> list[_Block]:
             spans = [s for s in line["spans"] if s["text"].strip()]
             if not spans:
                 continue
-            text = "".join(s["text"] for s in line["spans"]).strip()
+            full = "".join(s["text"] for s in line["spans"]).rstrip()
+            text = full.strip()
             main = max(spans, key=lambda s: len(s["text"]))
             bold = all(bool(s["flags"] & 16) or "bold" in s["font"].lower() for s in spans)
-            lines.append(_Line(text, _round(line["bbox"]), round(main["size"], 1), bold))
+            mono_spans = [s for s in spans if is_mono_font(s["font"], s["flags"])]
+            mono_chars = sum(len(s["text"].strip()) for s in mono_spans)
+            mono = mono_chars >= CODE_LINE_FRACTION * max(1, sum(len(s["text"].strip()) for s in spans))
+            char_w = 0.0
+            if mono_spans:
+                widest = max(mono_spans, key=lambda s: len(s["text"]))
+                if widest["text"]:
+                    char_w = (widest["bbox"][2] - widest["bbox"][0]) / len(widest["text"])
+            lead = len(full) - len(full.lstrip())
+            x_text = float(line["bbox"][0]) + lead * char_w
+            lines.append(_Line(text, _round(line["bbox"]), round(main["size"], 1), bold,
+                               mono=mono, raw=full.lstrip(), x_text=x_text, char_w=char_w))
         if lines:
             blocks.append(_Block(lines, block.get("number", len(blocks))))
     return blocks
@@ -330,6 +348,10 @@ def _find_figures(page: pymupdf.Page, layout: _Page, body_lines: list[_Line], co
         if long_lines >= 3:  # a shaded text panel, not a chart
             counts["vector_text_panel_skipped"] += 1
             continue
+        mono_lines = sum(1 for l in inside if l.mono)
+        if mono_lines >= 3 and mono_lines >= 0.6 * len(inside):  # a framed code listing
+            counts["vector_code_panel_skipped"] += 1
+            continue
         figures.append(_Item(
             kind="figure", element_id="", bbox=box,
             figure=FigureData("vector"),
@@ -414,10 +436,27 @@ def _build_page(page: pymupdf.Page, layout: _Page, repeated: set[str], doc: Extr
     body_blocks.sort(key=lambda b: next((i for i, x in enumerate(layout.blocks) if x.block_no == b.block_no), 0))
     pending = sorted(objects, key=lambda o: (o.bbox[1], o.bbox[0]))
     items: list[_Item] = []
-    text_n = 0
+    text_n = code_n = 0
     for block in body_blocks:
         while pending and pending[0].bbox[1] <= block.bbox[1]:
             items.append(pending.pop(0))
+        if _is_code_block(block):
+            prev = items[-1] if items else None
+            if prev is not None and prev.kind == "code" and _continues_code(prev, block):
+                prev.lines.extend(block.lines)
+                prev.bbox = _union([prev.bbox, block.bbox])
+                prev.raw_text = _code_text(prev.lines)
+                continue
+            lines, bbox, block_no = list(block.lines), block.bbox, block.block_no
+            if (prev is not None and prev.kind == "text" and prev.lines and all(l.mono for l in prev.lines)
+                    and prev.element_id == f"{short}:p{pno}:x{text_n}" and _continues_code(prev, block)):
+                items.pop()  # a short monospace block just above the listing (e.g. its import line)
+                text_n -= 1
+                lines, bbox, block_no = prev.lines + lines, _union([prev.bbox, bbox]), prev.block_no
+            code_n += 1
+            items.append(_Item(kind="code", element_id=f"{short}:p{pno}:c{code_n}", bbox=bbox,
+                               raw_text=_code_text(lines), lines=lines, block_no=block_no))
+            continue
         text_n += 1
         items.append(_Item(kind="text", element_id=f"{short}:p{pno}:x{text_n}", bbox=block.bbox,
                            raw_text=block.raw_text, lines=block.lines, block_no=block.block_no))
@@ -428,6 +467,40 @@ def _build_page(page: pymupdf.Page, layout: _Page, repeated: set[str], doc: Extr
         doc.add_issue("possible_scanned_page", "Page has almost no text layer but contains a large image; OCR was not run",
                       page=pno)
     return items
+
+
+def _is_code_block(block: _Block) -> bool:
+    mono = sum(1 for line in block.lines if line.mono)
+    if mono < CODE_LINE_FRACTION * len(block.lines):
+        return False
+    return len(block.lines) >= 2 or looks_like_code_line(block.lines[0].raw)
+
+
+def _line_height(lines: list[_Line]) -> float:
+    heights = sorted(l.bbox[3] - l.bbox[1] for l in lines)
+    return heights[len(heights) // 2] if heights else 10.0
+
+
+def _continues_code(prev: _Item, block: _Block) -> bool:
+    gap = block.bbox[1] - prev.bbox[3]
+    return -2 <= gap <= 3 * _line_height(prev.lines) and abs(block.bbox[0] - prev.bbox[0]) < 120
+
+
+def _code_text(lines: list[_Line]) -> str:
+    """Rebuild a code block with indentation from character positions and blank lines from gaps."""
+    widths = sorted(l.char_w for l in lines if l.char_w > 0)
+    char_w = widths[len(widths) // 2] if widths else max(1.0, 0.6 * lines[0].size)
+    left = min(l.x_text for l in lines)
+    height = _line_height(lines)
+    out: list[str] = []
+    prev_bottom: float | None = None
+    for line in lines:
+        if prev_bottom is not None and line.bbox[1] - prev_bottom > 0.8 * height:
+            out.append("")
+        indent = max(0, round((line.x_text - left) / char_w))
+        out.append(" " * indent + line.raw)
+        prev_bottom = line.bbox[3]
+    return "\n".join(out)
 
 
 def _save_crop(page: pymupdf.Page, item: _Item, out_dir: Path, doc: ExtractedDocument) -> None:
@@ -504,6 +577,14 @@ def _assemble(doc: ExtractedDocument, page_items: list[tuple[_Page, list[_Item]]
                     location={"page": layout.number, "block": item.block_no,
                               **({"heading_source": heading_info[item.element_id][0]} if level else {})},
                 )
+            elif kind == "code":
+                element = Element(
+                    element_id=item.element_id, kind="code", order=order, text=item.raw_text,
+                    raw_text=item.raw_text, page=layout.number, page_label=layout.label, bbox=item.bbox,
+                    section_path=path,
+                    location={"page": layout.number, "block": item.block_no,
+                              "language": guess_language(item.raw_text)},
+                )
             else:
                 caption = item.caption
                 text = _table_text(item.table) if item.table else (item.figure.text_labels or "")
@@ -553,6 +634,37 @@ def _continuation_hints(doc: ExtractedDocument, page_items: list[tuple[_Page, li
         doc.add_issue("possible_table_continuation",
                       f"Table may continue across pages {prev.number}-{nxt.number} ({evidence}); kept as separate tables",
                       severity="info", element_ids=[last.element_id, first.element_id], evidence=evidence)
+
+
+def outline_by_page(bookmarks: list[dict], page_count: int) -> dict[int, list[str]]:
+    """Bookmark path (chapter > section ...) in effect on each page."""
+    marks = sorted((b for b in bookmarks if (b.get("page") or 0) > 0),
+                   key=lambda b: b["page"])
+    stack: list[tuple[int, str]] = []
+    out: dict[int, list[str]] = {}
+    i = 0
+    for page in range(1, page_count + 1):
+        while i < len(marks) and marks[i]["page"] <= page:
+            level, title = int(marks[i].get("level") or 1), clean_text(marks[i].get("title"))
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            if title:
+                stack.append((level, title))
+            i += 1
+        out[page] = [t for _, t in stack]
+    return out
+
+
+def _apply_outline(doc: ExtractedDocument) -> None:
+    """Record the PDF bookmark path for every element (books usually have reliable bookmarks)."""
+    bookmarks = doc.metadata.get("bookmarks") or []
+    if not bookmarks or not doc.page_count:
+        return
+    by_page = outline_by_page(bookmarks, doc.page_count)
+    for element in doc.elements:
+        path = by_page.get(element.page or 0)
+        if path:
+            element.location["outline"] = path
 
 
 # ---------------------------------------------------------------- entry point
@@ -627,6 +739,7 @@ def parse_pdf(path: Path, doc: ExtractedDocument, out_dir: Path | None = None,
                           severity="info", count=n)
         _assemble(doc, page_items, body_size)
         _continuation_hints(doc, page_items)
+        _apply_outline(doc)
 
         uncaptioned = [e.element_id for e in doc.elements if e.kind in ("table", "figure") and not e.caption]
         if uncaptioned:

@@ -8,10 +8,13 @@ sentence-transformers==6.2.0
 torch==2.14.1
 transformers==5.20.2
 rank-bm25==0.2.2
-# Stage 2B: grounded answering
+# Answers use the official OpenAI Python SDK (Responses API). Embeddings stay local.
 openai==3.37.0
 python-dotenv==1.2.4
-# Local web page
+# PostgreSQL + pgvector (Docker Compose). Generation is remote; retrieval is local.
+psycopg[binary]==3.3.9
+pgvector==0.5.1
+# Local web application
 fastapi==0.162.0
 uvicorn==0.54.0
 httpx==0.28.1

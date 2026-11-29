@@ -35,16 +35,17 @@ from ..indexing.index import IndexStore, LoadedIndex
 from .tokenize import tokenize
 from ..indexing.units import IndexUnit
 
-KINDS = ("heading", "text", "table", "figure")
+KINDS = ("heading", "text", "table", "figure", "code")
 MODES = ("hybrid", "bm25", "dense")
 
 
 class KeywordIndex:
     """BM25 over unit search texts (built in memory from the stored units)."""
 
-    def __init__(self, texts: Sequence[str]):
+    def __init__(self, texts: Sequence[str], is_code: Sequence[bool] | None = None):
         self.n = len(texts)
-        tokens = [tokenize(t) for t in texts]
+        code = is_code or [False] * self.n
+        tokens = [tokenize(t, camel_parts=c) for t, c in zip(texts, code)]
         self._bm25 = BM25Okapi(tokens) if self.n else None
 
     def scores(self, query: str) -> np.ndarray:
@@ -177,7 +178,7 @@ class HybridRetriever:
                                  f"{index.embedder_name}; dense retrieval disabled. Re-run indexing.")
             self.embedder = None
         start = time.perf_counter()
-        self.keyword = KeywordIndex([u.search_text for u in self.units])
+        self.keyword = KeywordIndex([u.search_text for u in self.units], [u.kind == "code" for u in self.units])
         self.build_seconds = time.perf_counter() - start
 
         self.kind_arr = np.array([u.kind for u in self.units])
@@ -227,7 +228,8 @@ class HybridRetriever:
     # ----------------------------------------------------------------- search
     def search(self, query: str, top_k: int | None = None, documents: Iterable[str] | None = None,
                kinds: Iterable[str] | None = None, mode: str = "hybrid",
-               config: RetrievalConfig | None = None) -> RetrievalResponse:
+               config: RetrievalConfig | None = None, doc_ids: Iterable[str] | None = None) -> RetrievalResponse:
+        """``doc_ids`` (exact document keys) bypasses the name matching of ``documents``."""
         cfg = config or self.config
         top_k = top_k or cfg.top_k
         timings: dict[str, float] = {}
@@ -239,8 +241,11 @@ class HybridRetriever:
         bad = [k for k in kinds or [] if k not in KINDS]
         if bad:
             raise ValueError(f"unknown element kind(s) {bad}; choose from {KINDS}")
-        doc_ids, doc_warnings = self.resolve_documents(documents)
-        warnings += doc_warnings
+        if doc_ids is not None:
+            doc_ids = set(doc_ids)
+        else:
+            doc_ids, doc_warnings = self.resolve_documents(documents)
+            warnings += doc_warnings
         mask = self._mask(doc_ids, kinds)
         filters = {"documents": list(documents or []), "kinds": kinds or [], "matched_doc_ids": sorted(doc_ids or [])}
 
