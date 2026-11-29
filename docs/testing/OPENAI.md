@@ -47,13 +47,27 @@ The 26 skips, and the exact reasons pytest printed:
 
 ## Live check
 
-The app was started with `scripts/start.sh` (database only; Ollama was not started). Health: schema 3, 2 documents, 10,580 chunks, 10,580 embeddings, query `gpt-6-luna`, answer `gpt-6.2-sol`. `var/eventwise.db` was unchanged (mtime 1795969147, 36,974,592 bytes).
+The first key was rejected (two `api_usage` rows, `failure`, $0.00). After the key was replaced and the app restarted, the same questions were run on 29 Nov 2026 against both books. Health stayed schema 3, 2 documents, 10,580 embeddings. `var/eventwise.db` was unchanged (mtime 1795969147, 36,974,592 bytes). The month's successful estimate is **$0.052146** across 10 calls. Ollama's service was then stopped. `~/.ollama/models` is still 10 GB; nothing was uninstalled or deleted.
 
-Two questions were then posted (`What is a lost update?`, then `Reply with the single word pong.`). Both returned HTTP 401 from `https://api.openai.com/v1/responses`. The stored message is "The OpenAI API key was rejected. No further request was sent." Each row in `api_usage` is `answer` / `gpt-6.2-sol` / `failure` / `$0.000000`. The key was not printed. No further live calls were made, so the $1 benchmark was not spent. Ollama was left running because this did not confirm the migration.
+Token columns below are the answer call. Luna calls are extra and are included in the cost.
 
-The planned comparison (defensive copy, immutability, row locking, ticket overselling, lost updates, an unsupported question) therefore has no OpenAI answer to score. The Ollama figures below are the earlier measurements, not a new run.
+| Question | Wall | Calls | Retrieval | Answer tokens in / out | Cost | Status | What it did |
+|---|---:|---:|---:|---|---:|---|---|
+| What is a lost update? | 4.64 s | 1 | — | 1997 / 90 | $0.005589 | sufficient | Cited DDIA p. 265, Preventing Lost Updates. The counter example is the lost-update case |
+| Why should a class minimize mutability? | 3.77 s | 1 | 19 ms | 2059 / 206 | $0.006904 | sufficient | Cited Effective Java Item 17, pp. 101–104. Thread safety and the cost of a new object are both in that item |
+| Java `getAreas` / `List.copyOf`, code field | 7.81 s | 2 | 99 ms | 2337 / 199 | $0.007640 | sufficient | Luna named defensive copying. Evidence is Item 50, pp. 254 and 256. General knowledge, unmarked, says `List.copyOf` is an unmodifiable snapshot and the copy is shallow |
+| Ticket `SELECT FOR UPDATE`, code field | 9.89 s | 2 | 147 ms | 2534 / 572 (41 reasoning) | $0.011882 | partial | Pessimistic lock, not sufficient to prevent overselling, conditional `UPDATE` shown as an illustration. Also says an ordinary `SELECT` is still allowed. A stored warning disagrees; that warning missed the negation |
+| React `useEffect` cleanup | 4.46 s | 1 | 23 ms | 1966 / 254 | $0.007151 | insufficient | Says the sources do not explain `useEffect`. One citation, DDIA p. 534, for a React mention. The cleanup account is under General knowledge |
+| Why prefer composition over inheritance? | 3.54 s | 1 | 19 ms | 1876 / 234 | $0.006726 | sufficient | Cited Item 18, pp. 111 and 113, including the `Properties` / `Hashtable` example |
+| Follow-up: is the returned list still backed by the original? | 4.02 s | 2 | 49 ms | 2227 / 93 | $0.006254 | insufficient | Luna rewrite 1.3 s. No citation. General knowledge: `values()` is a view, `List.copyOf` is a snapshot |
 
-## Ollama baseline this would have been compared with
+Luna analysis was $0.000111 (269 / 169 tokens, 60 of them reasoning, 4.6 s) for the Java snippet and $0.000131 (309 / 201, 62 reasoning, 2.1 s) for the SQL. The follow-up rewrite was $0.000060. No cached input tokens were reported. The answer costs above include the Luna call.
+
+## Comparison with the Ollama baseline
+
+On the same books, Sol was faster on every repeated question (about 4–10 s against 9–38 s) and the citations landed on the same items: Item 50, Item 17, Item 18, and Preventing Lost Updates. The Java answer no longer calls `List.copyOf` a view. The ticket answer states that an ordinary `SELECT` still works under the lock; the Ollama run sometimes said the opposite. The checker still stored that reader warning, because the sentence "does not, by itself, block an ordinary SELECT" does not match the pattern it looks for. Retrieval time was the same order as the warm Ollama runs (19–147 ms). The OpenAI estimate for all seven questions is $0.052.
+
+## Ollama baseline
 
 Whole library, both books, from the session before this migration. Times are wall clock. Tokens are prompt/completion as Ollama reported them.
 
@@ -81,4 +95,4 @@ scripts/stop.sh           # stops the app only
 docker compose stop       # stops the database; does not delete the volume
 ```
 
-Replace the key and restart the app before asking again. A rejected key stays failed for the life of the process.
+A rejected key stays failed until the process is restarted. The process that produced the table above is using the replaced key.
